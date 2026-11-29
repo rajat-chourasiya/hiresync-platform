@@ -25,6 +25,7 @@ import { BillingModule } from './modules/billing/billing.module';
 import { QuestionsModule } from './modules/questions/questions.module';
 import { ComparisonModule } from './modules/comparison/comparison.module';
 import { RolesModule } from './modules/roles/roles.module';
+import { RoundsModule } from './modules/rounds/rounds.module';
 
 @Module({
   imports: [
@@ -48,6 +49,7 @@ import { RolesModule } from './modules/roles/roles.module';
     QuestionsModule,
     ComparisonModule,
     RolesModule,
+    RoundsModule,
     ThrottlerModule.forRoot([{
       ttl: Number(process.env.THROTTLE_TTL) * 1000,
       limit: Number(process.env.THROTTLE_LIMIT),

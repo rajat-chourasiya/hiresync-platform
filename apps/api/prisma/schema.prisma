@@ -537,3 +537,47 @@ model AuditLog {
   @@index([orgId, createdAt])
   @@map("audit_logs")
 }
+
+model RoundTemplate {
+  id                    String    @id @default(uuid())
+  orgId                 String
+  jobId                 String
+  roundNumber           Int
+  roundName             String
+  roundType             String    // coding | aptitude | english | technical_interview | system_design | behavioral | group_discussion | hr_round | hiring_manager_final
+  isAiOnly              Boolean   @default(false)
+  interviewMode         String    @default("single")  // single | panel
+  approvalRule          String    @default("ALL_MUST_APPROVE") // ALL_MUST_APPROVE | ANY_ONE_APPROVES | MAJORITY
+  isShortlistGate       Boolean   @default(false)
+  fixedDate             DateTime?
+  config                Json?
+  assignedInterviewerIds String[] @default([])
+  createdAt             DateTime  @default(now())
+
+  candidateRounds CandidateRound[]
+
+  @@unique([jobId, roundNumber])
+  @@index([orgId])
+  @@index([jobId])
+  @@map("round_templates")
+}
+
+model CandidateRound {
+  id              String    @id @default(uuid())
+  orgId           String
+  roundTemplateId String
+  applicationId   String
+  candidateId     String
+  status          String    @default("locked") // locked | unlocked | in_progress | passed | failed | split_decision
+  interviewId     String?
+  startedAt       DateTime?
+  completedAt     DateTime?
+  createdAt       DateTime  @default(now())
+
+  roundTemplate RoundTemplate @relation(fields: [roundTemplateId], references: [id])
+
+  @@unique([roundTemplateId, applicationId])
+  @@index([orgId])
+  @@index([applicationId])
+  @@map("candidate_rounds")
+}
