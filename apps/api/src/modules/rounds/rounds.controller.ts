@@ -1,0 +1,30 @@
+import { Controller, Post, Get, Body, Param, UseGuards, Req } from '@nestjs/common';
+import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { RoundsService } from './rounds.service';
+import { DefineRoundSequenceDto } from './dto/define-round-sequence.dto';
+import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { PermissionsGuard } from '../../common/guards/permissions.guard';
+import { RequirePermission } from '../../common/decorators/require-permission.decorator';
+
+@ApiTags('rounds')
+@Controller()
+@UseGuards(JwtAuthGuard, PermissionsGuard)
+@ApiBearerAuth()
+export class RoundsController {
+  constructor(private roundsService: RoundsService) {}
+
+  @Post('jobs/:jobId/rounds')
+  @RequirePermission('jobs.create')
+  defineSequence(
+    @Req() req: any,
+    @Param('jobId') jobId: string,
+    @Body() dto: DefineRoundSequenceDto,
+  ) {
+    return this.roundsService.defineSequence(req.user.orgId, jobId, dto);
+  }
+
+  @Get('jobs/:jobId/rounds')
+  listByJob(@Req() req: any, @Param('jobId') jobId: string) {
+    return this.roundsService.listByJob(req.user.orgId, jobId);
+  }
+}
