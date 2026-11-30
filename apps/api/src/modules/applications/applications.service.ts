@@ -63,6 +63,38 @@ export class ApplicationsService {
     data: { orgId, jobId: job.id, candidateId: candidate.id, status: initialStatus, aiAnalysisStatus: initialAiStatus },
   });
 
+  // F3: If Round 1 template exists for this job, create CandidateRound entries
+  const round1Template = await this.prisma.roundTemplate.findFirst({
+    where: { jobId: job.id, orgId, roundNumber: 1 },
+  });
+  if (round1Template) {
+    await this.prisma.candidateRound.create({
+      data: {
+        orgId,
+        roundTemplateId: round1Template.id,
+        applicationId: application.id,
+        candidateId: candidate.id,
+        status: 'unlocked',
+      },
+    });
+    // Create locked entries for subsequent rounds
+    const remainingTemplates = await this.prisma.roundTemplate.findMany({
+      where: { jobId: job.id, orgId, roundNumber: { gt: 1 } },
+      orderBy: { roundNumber: 'asc' },
+    });
+    for (const template of remainingTemplates) {
+      await this.prisma.candidateRound.create({
+        data: {
+          orgId,
+          roundTemplateId: template.id,
+          applicationId: application.id,
+          candidateId: candidate.id,
+          status: 'locked',
+        },
+      });
+    }
+  }
+
   if (duplicateResume) {
     await this.prisma.auditLog.create({
       data: {
