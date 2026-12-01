@@ -4,10 +4,19 @@ import {
   Post,
   Body,
   Param,
+  Query,
   UseGuards,
   Req,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import {
+  ApiBearerAuth,
+  ApiOperation,
+  ApiParam,
+  ApiProperty,
+  ApiQuery,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
 import { IsArray, IsIn, IsString, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 import { RoundProgressionService } from './round-progression.service';
@@ -17,14 +26,17 @@ import { RequirePermission } from '../../common/decorators/require-permission.de
 import { CandidateAuthGuard } from '../../common/guards/candidate-auth.guard';
 
 class EvaluationEntryDto {
+  @ApiProperty({ example: 'user-uuid' })
   @IsString()
   interviewerId!: string;
 
+  @ApiProperty({ enum: ['pass', 'fail'], example: 'pass' })
   @IsIn(['pass', 'fail'])
   decision!: 'pass' | 'fail';
 }
 
 class EvaluateHumanRoundDto {
+  @ApiProperty({ type: [EvaluationEntryDto] })
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => EvaluationEntryDto)
@@ -32,6 +44,7 @@ class EvaluateHumanRoundDto {
 }
 
 class CompleteAiRoundDto {
+  @ApiProperty({ enum: ['passed', 'failed'], example: 'passed' })
   @IsIn(['passed', 'failed'])
   result!: 'passed' | 'failed';
 }
@@ -46,13 +59,18 @@ export class CandidateRoundProgressionController {
   constructor(private progressionService: RoundProgressionService) {}
 
   @Get()
-  listMyRounds(@Req() req: any, @Param() params: Record<string, string>) {
-    const applicationId = (req.query as Record<string, string>).applicationId;
+  @ApiOperation({ summary: 'List candidate round progress for an application' })
+  @ApiQuery({ name: 'applicationId', required: true, description: 'Application ID' })
+  @ApiResponse({ status: 200, description: 'Ordered list of candidate round statuses' })
+  listMyRounds(@Req() req: any, @Query('applicationId') applicationId: string) {
     return this.progressionService.listMyRounds(req.candidate.candidateId, applicationId);
   }
 
   // route: candidate/rounds/:roundTemplateId/start
   @Post(':roundTemplateId/start')
+  @ApiOperation({ summary: 'Start an unlocked candidate round' })
+  @ApiParam({ name: 'roundTemplateId', description: 'Round template ID' })
+  @ApiResponse({ status: 201, description: 'Round moved to in_progress' })
   startRound(@Req() req: any, @Param('roundTemplateId') roundTemplateId: string) {
     return this.progressionService.startRound(req.candidate.candidateId, roundTemplateId);
   }
@@ -69,6 +87,9 @@ export class StaffRoundProgressionController {
 
   @Post('candidate-rounds/:candidateRoundId/complete-ai')
   @RequirePermission('applications.review')
+  @ApiOperation({ summary: 'Manually complete an AI-only candidate round (override)' })
+  @ApiParam({ name: 'candidateRoundId', description: 'CandidateRound ID' })
+  @ApiResponse({ status: 201, description: 'AI round completed and next round unlocked if passed' })
   completeAiRound(
     @Req() req: any,
     @Param('candidateRoundId') candidateRoundId: string,
@@ -79,6 +100,9 @@ export class StaffRoundProgressionController {
 
   @Post('candidate-rounds/:candidateRoundId/evaluate')
   @RequirePermission('applications.review')
+  @ApiOperation({ summary: 'Evaluate a human/panel candidate round' })
+  @ApiParam({ name: 'candidateRoundId', description: 'CandidateRound ID' })
+  @ApiResponse({ status: 201, description: 'Human round evaluated with approval rule applied' })
   evaluateHumanRound(
     @Req() req: any,
     @Param('candidateRoundId') candidateRoundId: string,
@@ -93,6 +117,9 @@ export class StaffRoundProgressionController {
 
   @Get('jobs/:jobId/round-progress')
   @RequirePermission('applications.view')
+  @ApiOperation({ summary: 'List all candidates round progress for a job' })
+  @ApiParam({ name: 'jobId', description: 'Job ID' })
+  @ApiResponse({ status: 200, description: 'Per-application round progress matrix' })
   listRoundProgress(@Req() req: any, @Param('jobId') jobId: string) {
     return this.progressionService.listRoundProgressByJob(req.user.orgId, jobId);
   }

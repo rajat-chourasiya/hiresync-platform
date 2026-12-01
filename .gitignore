@@ -71,3 +71,10 @@ Thumbs.db
 # =========================
 .pnp
 .pnp.*
+
+
+/.agents/skills/gravitas/
+
+skills-lock.json
+
+gemini.md

@@ -6,16 +6,18 @@ import {
   CandidateRoundProgressionController,
   StaffRoundProgressionController,
 } from './round-progression.controller';
+import { RoundGradingService } from './round-grading.service';
 import { DatabaseModule } from '../../database/database.module';
+import { AiModule } from '../ai/ai.module';
 
 @Module({
-  imports: [DatabaseModule],
+  imports: [DatabaseModule, AiModule],
   controllers: [
     RoundsController,
     CandidateRoundProgressionController,
     StaffRoundProgressionController,
   ],
-  providers: [RoundsService, RoundProgressionService],
-  exports: [RoundsService, RoundProgressionService],
+  providers: [RoundsService, RoundProgressionService, RoundGradingService],
+  exports: [RoundsService, RoundProgressionService, RoundGradingService],
 })
 export class RoundsModule {}
