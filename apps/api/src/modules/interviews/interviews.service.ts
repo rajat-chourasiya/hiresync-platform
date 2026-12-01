@@ -71,6 +71,22 @@ async schedule(orgId: string, dto: ScheduleInterviewDto) {
     data: { status: 'interview_scheduled' },
   });
 
+  // Link matching human CandidateRound rows to this Interview
+  await this.prisma.candidateRound.updateMany({
+    where: {
+      orgId,
+      applicationId: { in: dto.applicationIds },
+      interviewId: null,
+      status: { in: ['unlocked', 'in_progress'] },
+      roundTemplate: {
+        jobId: job.id,
+        roundType: interview.roundType,
+        isAiOnly: false,
+      },
+    },
+    data: { interviewId: interview.id },
+  });
+
 
   const uniqueApplications = Array.from(new Map(applications.map((a) => [a.candidateId, a])).values());
   for (const application of uniqueApplications) {
