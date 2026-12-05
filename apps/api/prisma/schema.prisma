@@ -240,15 +240,19 @@ model Interview {
   scheduledEnd   DateTime
   roomId         String                 @unique
   status         String                 @default("scheduled")
+  roundTemplateId    String?
+  absentCandidateIds String[] @default([])
   createdAt      DateTime               @default(now())
 
   feedbacks      Feedback[]
   accessTokens   InterviewAccessToken[]
   room           InterviewRoom?
+  roundTemplate  RoundTemplate?         @relation(fields: [roundTemplateId], references: [id])
 
   @@index([orgId])
   @@index([jobId])
   @@index([scheduledStart])
+  @@index([roundTemplateId])
   @@map("interviews")
 }
 
@@ -554,9 +558,15 @@ model RoundTemplate {
   fixedDate             DateTime?
   config                Json?
   assignedInterviewerIds String[] @default([])
+  candidateMode         String    @default("single")  // single | group
+  minGroupSize          Int?
+  maxGroupSize          Int?
+  onFail                String    @default("reject")  // reject | hold | continue
+  allowSkip             Boolean   @default(true)
   createdAt             DateTime  @default(now())
 
   candidateRounds CandidateRound[]
+  interviews      Interview[]
 
   @@unique([jobId, roundNumber])
   @@index([orgId])
@@ -570,18 +580,25 @@ model CandidateRound {
   roundTemplateId String
   applicationId   String
   candidateId     String
-  status          String    @default("locked") // locked | unlocked | in_progress | passed | failed | split_decision
+  status          String    @default("locked") // locked | unlocked | in_progress | passed | failed | split_decision | skipped
   interviewId     String?
+  availableFrom   DateTime?
+  dueAt           DateTime?
+  statusReason    String?
+  updatedBy       String?
   startedAt       DateTime?
   completedAt     DateTime?
   createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @default(now()) @updatedAt
 
   roundTemplate   RoundTemplate    @relation(fields: [roundTemplateId], references: [id])
-  application     Application      @relation(fields: [applicationId], references: [id])
+  application     Application      @relation(fields: [applicationId], references: [id], onDelete: Cascade)
   candidateProfile CandidateProfile @relation(fields: [candidateId], references: [id])
 
   @@unique([roundTemplateId, applicationId])
   @@index([orgId])
   @@index([applicationId])
+  @@index([roundTemplateId, status])
+  @@index([candidateId])
   @@map("candidate_rounds")
 }

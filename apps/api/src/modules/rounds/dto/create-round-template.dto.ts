@@ -4,7 +4,11 @@ import {
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
-  VALID_ROUND_TYPES, VALID_APPROVAL_RULES, VALID_INTERVIEW_MODES,
+  VALID_ROUND_TYPES,
+  VALID_APPROVAL_RULES,
+  VALID_INTERVIEW_MODES,
+  VALID_CANDIDATE_MODES,
+  VALID_ON_FAIL_RULES,
 } from '../constants/round-types';
 
 export class CreateRoundTemplateDto {
@@ -62,4 +66,33 @@ export class CreateRoundTemplateDto {
   @IsString({ each: true })
   @IsOptional()
   assignedInterviewerIds?: string[];
+
+  @ApiPropertyOptional({ enum: VALID_CANDIDATE_MODES, example: 'single' })
+  @IsString()
+  @IsIn(VALID_CANDIDATE_MODES)
+  @IsOptional()
+  candidateMode?: string;
+
+  @ApiPropertyOptional({ example: 2, minimum: 2 })
+  @IsInt()
+  @Min(2)
+  @IsOptional()
+  minGroupSize?: number;
+
+  @ApiPropertyOptional({ example: 5, minimum: 2 })
+  @IsInt()
+  @Min(2)
+  @IsOptional()
+  maxGroupSize?: number;
+
+  @ApiPropertyOptional({ enum: VALID_ON_FAIL_RULES, example: 'reject' })
+  @IsString()
+  @IsIn(VALID_ON_FAIL_RULES)
+  @IsOptional()
+  onFail?: string;
+
+  @ApiPropertyOptional({ example: true })
+  @IsBoolean()
+  @IsOptional()
+  allowSkip?: boolean;
 }

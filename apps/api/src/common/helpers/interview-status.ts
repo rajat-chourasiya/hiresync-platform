@@ -51,7 +51,10 @@ export async function syncInterviewLifecycle(prisma: PrismaClient, interviewId: 
 
   let changed = false;
   if (next !== interview.status) {
-    await prisma.interview.update({ where: { id: interviewId }, data: { status: next } });
+    await prisma.interview.updateMany({
+      where: { id: interviewId, orgId: interview.orgId },
+      data: { status: next },
+    });
     changed = true;
   }
 

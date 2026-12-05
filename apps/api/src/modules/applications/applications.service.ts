@@ -4,6 +4,7 @@ import { ApplyDto } from './dto/apply.dto';
 import { aiAnalysisQueue } from '../queue/ai-analysis.queue';
 import { ReviewApplicationDto } from './dto/review-application.dto';
 import { EmailService } from '../email/email.service';
+import { RoundsService } from '../rounds/rounds.service';
 
 const LEVEL_WEIGHT: Record<string, number> = {
   FRESHER: 0, L1: 1, L2: 2, L3: 3, L4: 4, L5: 5, L6: 6,
@@ -11,7 +12,11 @@ const LEVEL_WEIGHT: Record<string, number> = {
 
 @Injectable()
 export class ApplicationsService {
-  constructor(private prisma: PrismaService, private emailService: EmailService) { }
+  constructor(
+    private prisma: PrismaService,
+    private emailService: EmailService,
+    private roundsService: RoundsService,
+  ) { }
 
   async apply(orgId: string, jobSlug: string, dto: ApplyDto) {
   const job = await this.prisma.job.findUnique({ where: { orgId_slug: { orgId, slug: jobSlug } } });
@@ -63,37 +68,9 @@ export class ApplicationsService {
     data: { orgId, jobId: job.id, candidateId: candidate.id, status: initialStatus, aiAnalysisStatus: initialAiStatus },
   });
 
-  // F3: If Round 1 template exists for this job, create CandidateRound entries
-  const round1Template = await this.prisma.roundTemplate.findFirst({
-    where: { jobId: job.id, orgId, roundNumber: 1 },
-  });
-  if (round1Template) {
-    await this.prisma.candidateRound.create({
-      data: {
-        orgId,
-        roundTemplateId: round1Template.id,
-        applicationId: application.id,
-        candidateId: candidate.id,
-        status: 'unlocked',
-      },
-    });
-    // Create locked entries for subsequent rounds
-    const remainingTemplates = await this.prisma.roundTemplate.findMany({
-      where: { jobId: job.id, orgId, roundNumber: { gt: 1 } },
-      orderBy: { roundNumber: 'asc' },
-    });
-    for (const template of remainingTemplates) {
-      await this.prisma.candidateRound.create({
-        data: {
-          orgId,
-          roundTemplateId: template.id,
-          applicationId: application.id,
-          candidateId: candidate.id,
-          status: 'locked',
-        },
-      });
-    }
-  }
+  // Phase 1: idempotent CandidateRound creation (replaces inline candidateRound.create)
+  // Suspicious duplicates receive all rounds as 'locked' until released by a recruiter.
+  await this.roundsService.ensureCandidateRounds(application);
 
   if (duplicateResume) {
     await this.prisma.auditLog.create({
@@ -106,7 +83,7 @@ export class ApplicationsService {
       },
     });
   } else {
-    await aiAnalysisQueue.add('analyze', { applicationId: application.id });
+    await aiAnalysisQueue.add('analyze', { applicationId: application.id, orgId });
     await this.emailService.sendApplicationConfirmation(dto.email, dto.name, job.title);
   }
 
@@ -122,23 +99,38 @@ async releaseSuspiciousApplication(orgId: string, applicationId: string, decisio
   }
 
   if (decision === 'proceed') {
-    const updated = await this.prisma.application.update({
-      where: { id: applicationId },
+    await this.prisma.application.updateMany({
+      where: { id: applicationId, orgId },
       data: { status: 'applied', aiAnalysisStatus: 'queued' },
     });
-    await aiAnalysisQueue.add('analyze', { applicationId });
+    const updated = await this.prisma.application.findFirst({ where: { id: applicationId, orgId } });
+    if (!updated) throw new NotFoundException('Application not found');
 
-    const candidate = await this.prisma.candidateProfile.findUnique({ where: { id: application.candidateId } });
-    const job = await this.prisma.job.findUnique({ where: { id: application.jobId } });
+    await this.roundsService.ensureCandidateRounds(updated);
+    await this.prisma.candidateRound.updateMany({
+      where: {
+        orgId,
+        applicationId,
+        status: 'locked',
+        roundTemplate: { roundNumber: 1, orgId },
+      },
+      data: { status: 'unlocked' },
+    });
+
+    await aiAnalysisQueue.add('analyze', { applicationId, orgId });
+
+    const candidate = await this.prisma.candidateProfile.findFirst({ where: { id: application.candidateId, orgId } });
+    const job = await this.prisma.job.findFirst({ where: { id: application.jobId, orgId } });
     if (candidate && job) {
       await this.emailService.sendApplicationConfirmation(candidate.email, candidate.name, job.title);
     }
     return updated;
   } else {
-    return this.prisma.application.update({
-      where: { id: applicationId },
+    await this.prisma.application.updateMany({
+      where: { id: applicationId, orgId },
       data: { status: 'rejected' },
     });
+    return this.prisma.application.findFirst({ where: { id: applicationId, orgId } });
   }
 }
 
@@ -210,14 +202,17 @@ async review(orgId: string, applicationId: string, dto: ReviewApplicationDto) {
   });
   if (!application) throw new NotFoundException('Application not found');
 
-  const updated = await this.prisma.application.update({
-    where: { id: applicationId },
+  await this.prisma.application.updateMany({
+    where: { id: applicationId, orgId },
     data: { status: dto.status },
+  });
+  const updated = await this.prisma.application.findFirst({
+    where: { id: applicationId, orgId },
   });
 
   if (application.orgId) {
     await this.prisma.aiResumeAnalysis.updateMany({
-      where: { applicationId },
+      where: { applicationId, orgId },
       data: { reviewStatus: 'reviewed' },
     });
   }

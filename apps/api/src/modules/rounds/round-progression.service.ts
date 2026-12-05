@@ -3,8 +3,14 @@ import {
   BadRequestException,
   NotFoundException,
   ForbiddenException,
+  ConflictException,
 } from '@nestjs/common';
+import { Prisma, CandidateRound } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import {
+  BLOCKED_APPLICATION_STATUSES,
+  CANDIDATE_ROUND_TRANSITIONS,
+} from './constants/round-types';
 
 /** Panel approval rules */
 const APPROVAL_RULES = {
@@ -17,21 +23,147 @@ const APPROVAL_RULES = {
 export class RoundProgressionService {
   constructor(private prisma: PrismaService) {}
 
+  // ─── Guard: application must be active ───────────────────────────────────
+
+  async assertApplicationActive(
+    orgId: string,
+    applicationId: string,
+    tx?: Prisma.TransactionClient,
+  ) {
+    const db = tx ?? this.prisma;
+    const application = await db.application.findFirst({
+      where: { id: applicationId, orgId },
+    });
+    if (!application) throw new NotFoundException('Application not found');
+
+    if (
+      (BLOCKED_APPLICATION_STATUSES as readonly string[]).includes(application.status)
+    ) {
+      throw new BadRequestException(
+        `Application is not active (status: ${application.status})`,
+      );
+    }
+    return application;
+  }
+
+  // ─── State machine: compare-and-set transition ───────────────────────────
+
+  async transition(
+    round: Pick<CandidateRound, 'id' | 'orgId' | 'status'>,
+    to: string,
+    opts?: {
+      actor?: string;
+      reason?: string;
+      tx?: Prisma.TransactionClient;
+    },
+  ): Promise<CandidateRound> {
+    const allowed = CANDIDATE_ROUND_TRANSITIONS[round.status] ?? [];
+    if (!allowed.includes(to)) {
+      throw new BadRequestException(
+        `Invalid round transition from "${round.status}" to "${to}"`,
+      );
+    }
+
+    const db = opts?.tx ?? this.prisma;
+    const now = new Date();
+    const isTerminal = ['passed', 'failed', 'skipped'].includes(to);
+
+    const data: Prisma.CandidateRoundUpdateManyMutationInput = {
+      status: to,
+      statusReason: opts?.reason ?? null,
+      updatedBy: opts?.actor ?? null,
+      ...(to === 'in_progress' ? { startedAt: now } : {}),
+      ...(isTerminal ? { completedAt: now } : {}),
+      ...(to === 'unlocked' ? { completedAt: null } : {}),
+    };
+
+    const updated = await db.candidateRound.updateMany({
+      where: {
+        id: round.id,
+        orgId: round.orgId,
+        status: round.status,
+      },
+      data,
+    });
+
+    if (updated.count !== 1) {
+      throw new ConflictException(
+        `Concurrent modification detected on CandidateRound ${round.id}`,
+      );
+    }
+
+    const fresh = await db.candidateRound.findFirst({
+      where: { id: round.id, orgId: round.orgId },
+    });
+    if (!fresh) throw new NotFoundException('CandidateRound not found');
+    return fresh;
+  }
+
+  // ─── Apply outcome after terminal evaluation ─────────────────────────────
+
+  async applyOutcome(
+    orgId: string,
+    candidateRound: CandidateRound,
+    template: {
+      jobId: string;
+      roundNumber: number;
+      isShortlistGate: boolean;
+      onFail: string;
+    },
+    actor?: string,
+    tx?: Prisma.TransactionClient,
+  ) {
+    const db = tx ?? this.prisma;
+
+    if (candidateRound.status === 'passed') {
+      await this.checkShortlistGate(orgId, candidateRound.applicationId, template, db);
+      await this.unlockNextRound(
+        orgId,
+        candidateRound.applicationId,
+        template.roundNumber,
+        actor,
+        db,
+      );
+    } else if (candidateRound.status === 'failed') {
+      if (template.onFail === 'continue') {
+        await this.unlockNextRound(
+          orgId,
+          candidateRound.applicationId,
+          template.roundNumber,
+          actor,
+          db,
+        );
+      } else if (template.onFail === 'hold') {
+        await db.application.updateMany({
+          where: { id: candidateRound.applicationId, orgId },
+          data: { status: 'on_hold' },
+        });
+      } else {
+        // Default: reject
+        await db.application.updateMany({
+          where: { id: candidateRound.applicationId, orgId },
+          data: { status: 'rejected' },
+        });
+      }
+    }
+    // split_decision: no automatic action
+  }
+
   // ─── Candidate: list own rounds for an application ───────────────────────
 
-  async listMyRounds(candidateId: string, applicationId: string) {
+  async listMyRounds(orgId: string, candidateId: string, applicationId: string) {
     const application = await this.prisma.application.findFirst({
-      where: { id: applicationId, candidateId },
+      where: { id: applicationId, candidateId, orgId },
     });
     if (!application) throw new NotFoundException('Application not found');
 
     const templates = await this.prisma.roundTemplate.findMany({
-      where: { jobId: application.jobId },
+      where: { jobId: application.jobId, orgId },
       orderBy: { roundNumber: 'asc' },
     });
 
     const candidateRounds = await this.prisma.candidateRound.findMany({
-      where: { applicationId },
+      where: { applicationId, candidateId, orgId },
     });
 
     const roundMap = new Map(candidateRounds.map((cr) => [cr.roundTemplateId, cr]));
@@ -39,12 +171,15 @@ export class RoundProgressionService {
     return templates.map((t) => {
       const cr = roundMap.get(t.id);
       return {
+        roundTemplateId: t.id,
         roundNumber: t.roundNumber,
         roundName: t.roundName,
         roundType: t.roundType,
         isAiOnly: t.isAiOnly,
         isShortlistGate: t.isShortlistGate,
         status: cr?.status ?? 'locked',
+        availableFrom: cr?.availableFrom ?? t.fixedDate ?? null,
+        dueAt: cr?.dueAt ?? null,
         startedAt: cr?.startedAt ?? null,
         completedAt: cr?.completedAt ?? null,
       };
@@ -53,26 +188,34 @@ export class RoundProgressionService {
 
   // ─── Candidate: start a round ────────────────────────────────────────────
 
-  async startRound(candidateId: string, roundTemplateId: string) {
+  async startRound(orgId: string, candidateId: string, roundTemplateId: string) {
     const candidateRound = await this.prisma.candidateRound.findFirst({
-      where: { roundTemplateId, candidateId },
+      where: { roundTemplateId, candidateId, orgId },
+      include: { roundTemplate: true },
     });
 
     if (!candidateRound) throw new NotFoundException('Round not found for this candidate');
+
+    await this.assertApplicationActive(orgId, candidateRound.applicationId);
+
     if (candidateRound.status === 'locked') {
       throw new ForbiddenException('This round is locked — previous round must be completed first');
     }
+
+    const effectiveStart =
+      candidateRound.availableFrom ?? candidateRound.roundTemplate.fixedDate;
+    if (effectiveStart && new Date() < effectiveStart) {
+      throw new ForbiddenException('This round has not started yet');
+    }
+
     if (candidateRound.status === 'in_progress') {
       throw new BadRequestException('Round already started');
     }
-    if (['passed', 'failed'].includes(candidateRound.status)) {
+    if (['passed', 'failed', 'skipped'].includes(candidateRound.status)) {
       throw new BadRequestException('Round already completed');
     }
 
-    return this.prisma.candidateRound.update({
-      where: { id: candidateRound.id },
-      data: { status: 'in_progress', startedAt: new Date() },
-    });
+    return this.transition(candidateRound, 'in_progress', { actor: candidateId });
   }
 
   // ─── Staff: complete an AI-only round ────────────────────────────────────
@@ -81,6 +224,7 @@ export class RoundProgressionService {
     orgId: string,
     candidateRoundId: string,
     result: 'passed' | 'failed',
+    actor?: string,
   ) {
     const candidateRound = await this.prisma.candidateRound.findFirst({
       where: { id: candidateRoundId, orgId },
@@ -95,17 +239,20 @@ export class RoundProgressionService {
       throw new BadRequestException('Round is not in progress');
     }
 
-    const updated = await this.prisma.candidateRound.update({
-      where: { id: candidateRoundId },
-      data: { status: result, completedAt: new Date() },
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await this.transition(candidateRound, result, {
+        actor: actor ?? 'staff',
+        tx,
+      });
+      await this.applyOutcome(
+        orgId,
+        updated,
+        candidateRound.roundTemplate,
+        actor ?? 'staff',
+        tx,
+      );
+      return updated;
     });
-
-    await this.checkShortlistGate(orgId, candidateRound.applicationId, candidateRound.roundTemplate);
-    if (result === 'passed') {
-      await this.unlockNextRound(orgId, candidateRound.applicationId, candidateRound.roundTemplate.roundNumber);
-    }
-
-    return updated;
   }
 
   // ─── Staff: evaluate a human round (panel approval logic) ────────────────
@@ -114,6 +261,7 @@ export class RoundProgressionService {
     orgId: string,
     candidateRoundId: string,
     evaluations: Array<{ interviewerId: string; decision: 'pass' | 'fail' }>,
+    actor?: string,
   ) {
     const candidateRound = await this.prisma.candidateRound.findFirst({
       where: { id: candidateRoundId, orgId },
@@ -145,62 +293,81 @@ export class RoundProgressionService {
         ? 'passed'
         : 'failed';
 
-    const updated = await this.prisma.candidateRound.update({
-      where: { id: candidateRoundId },
-      data: { status: finalStatus, completedAt: new Date() },
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await this.transition(candidateRound, finalStatus, {
+        actor: actor ?? 'staff',
+        tx,
+      });
+      await this.applyOutcome(
+        orgId,
+        updated,
+        candidateRound.roundTemplate,
+        actor ?? 'staff',
+        tx,
+      );
+      return updated;
     });
-
-    if (finalStatus === 'passed') {
-      await this.checkShortlistGate(orgId, candidateRound.applicationId, candidateRound.roundTemplate);
-      await this.unlockNextRound(orgId, candidateRound.applicationId, candidateRound.roundTemplate.roundNumber);
-    } else if (finalStatus === 'failed') {
-      await this.checkShortlistGate(orgId, candidateRound.applicationId, candidateRound.roundTemplate);
-    }
-
-    return updated;
   }
 
   // ─── Unlock the next round after current is passed ───────────────────────
 
-  async unlockNextRound(orgId: string, applicationId: string, currentRoundNumber: number) {
-    const application = await this.prisma.application.findUnique({
-      where: { id: applicationId },
+  async unlockNextRound(
+    orgId: string,
+    applicationId: string,
+    currentRoundNumber: number,
+    actor?: string,
+    tx?: Prisma.TransactionClient,
+  ) {
+    const db = tx ?? this.prisma;
+    const application = await db.application.findFirst({
+      where: { id: applicationId, orgId },
     });
     if (!application) return;
 
-    const nextTemplate = await this.prisma.roundTemplate.findFirst({
+    const nextTemplate = await db.roundTemplate.findFirst({
       where: { jobId: application.jobId, orgId, roundNumber: currentRoundNumber + 1 },
     });
-    if (!nextTemplate) return; // No more rounds
+    if (!nextTemplate) return;
 
-    const nextCandidateRound = await this.prisma.candidateRound.findFirst({
-      where: { applicationId, roundTemplateId: nextTemplate.id },
+    const nextCandidateRound = await db.candidateRound.findFirst({
+      where: { applicationId, roundTemplateId: nextTemplate.id, orgId },
     });
 
     if (nextCandidateRound && nextCandidateRound.status === 'locked') {
-      await this.prisma.candidateRound.update({
-        where: { id: nextCandidateRound.id },
-        data: { status: 'unlocked' },
+      await this.transition(nextCandidateRound, 'unlocked', {
+        actor: actor ?? 'system',
+        tx: db,
       });
     }
   }
 
-  // ─── Check shortlist gate: if gate round failed → reject application ─────
+  // ─── Check shortlist gate: if gate round passed -> shortlisted ───────────
 
   async checkShortlistGate(
     orgId: string,
     applicationId: string,
     template: { isShortlistGate: boolean; roundNumber: number },
+    tx?: Prisma.TransactionClient,
   ) {
     if (!template.isShortlistGate) return;
+    const db = tx ?? this.prisma;
 
-    const candidateRound = await this.prisma.candidateRound.findFirst({
-      where: { applicationId, roundTemplate: { roundNumber: template.roundNumber, orgId } },
+    const candidateRound = await db.candidateRound.findFirst({
+      where: {
+        applicationId,
+        orgId,
+        roundTemplate: { roundNumber: template.roundNumber, orgId },
+      },
     });
 
-    if (candidateRound?.status === 'failed') {
-      await this.prisma.application.update({
-        where: { id: applicationId },
+    if (candidateRound?.status === 'passed') {
+      await db.application.updateMany({
+        where: { id: applicationId, orgId },
+        data: { status: 'shortlisted' },
+      });
+    } else if (candidateRound?.status === 'failed') {
+      await db.application.updateMany({
+        where: { id: applicationId, orgId },
         data: { status: 'rejected' },
       });
     }
@@ -218,7 +385,7 @@ export class RoundProgressionService {
     });
 
     const applications = await this.prisma.application.findMany({
-      where: { jobId },
+      where: { jobId, orgId },
       include: {
         candidate: { select: { id: true, name: true, email: true } },
       },
@@ -237,6 +404,8 @@ export class RoundProgressionService {
         rounds: templates.map((t) => {
           const cr = appRounds.find((r) => r.roundTemplateId === t.id);
           return {
+            candidateRoundId: cr?.id ?? null,
+            roundTemplateId: t.id,
             roundNumber: t.roundNumber,
             roundName: t.roundName,
             status: cr?.status ?? 'locked',
