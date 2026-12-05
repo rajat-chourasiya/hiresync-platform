@@ -63,7 +63,11 @@ export class CandidateRoundProgressionController {
   @ApiQuery({ name: 'applicationId', required: true, description: 'Application ID' })
   @ApiResponse({ status: 200, description: 'Ordered list of candidate round statuses' })
   listMyRounds(@Req() req: any, @Query('applicationId') applicationId: string) {
-    return this.progressionService.listMyRounds(req.candidate.candidateId, applicationId);
+    return this.progressionService.listMyRounds(
+      req.candidate.orgId,
+      req.candidate.candidateId,
+      applicationId,
+    );
   }
 
   // route: candidate/rounds/:roundTemplateId/start
@@ -72,7 +76,11 @@ export class CandidateRoundProgressionController {
   @ApiParam({ name: 'roundTemplateId', description: 'Round template ID' })
   @ApiResponse({ status: 201, description: 'Round moved to in_progress' })
   startRound(@Req() req: any, @Param('roundTemplateId') roundTemplateId: string) {
-    return this.progressionService.startRound(req.candidate.candidateId, roundTemplateId);
+    return this.progressionService.startRound(
+      req.candidate.orgId,
+      req.candidate.candidateId,
+      roundTemplateId,
+    );
   }
 }
 
@@ -95,7 +103,12 @@ export class StaffRoundProgressionController {
     @Param('candidateRoundId') candidateRoundId: string,
     @Body() dto: CompleteAiRoundDto,
   ) {
-    return this.progressionService.completeAiRound(req.user.orgId, candidateRoundId, dto.result);
+    return this.progressionService.completeAiRound(
+      req.user.orgId,
+      candidateRoundId,
+      dto.result,
+      req.user.sub,
+    );
   }
 
   @Post('candidate-rounds/:candidateRoundId/evaluate')
@@ -112,6 +125,7 @@ export class StaffRoundProgressionController {
       req.user.orgId,
       candidateRoundId,
       dto.evaluations,
+      req.user.sub,
     );
   }
 

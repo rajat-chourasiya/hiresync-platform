@@ -128,17 +128,17 @@ async function runSweep() {
 
     // Fetch supporting data once per interview
     const [job, candidates, interviewers, questionSets] = await Promise.all([
-      prisma.job.findUnique({ where: { id: interview.jobId }, select: { title: true } }),
+      prisma.job.findFirst({ where: { id: interview.jobId, orgId: interview.orgId }, select: { title: true } }),
       prisma.candidateProfile.findMany({
-        where: { id: { in: interview.candidateIds } },
+        where: { id: { in: interview.candidateIds }, orgId: interview.orgId },
         select: { id: true, name: true, email: true, timezone: true },
       }),
       prisma.user.findMany({
-        where: { id: { in: interview.interviewerIds } },
+        where: { id: { in: interview.interviewerIds }, orgId: interview.orgId },
         select: { id: true, name: true, email: true, timezone: true },
       }),
       prisma.aiGeneratedQuestionSet.findMany({
-        where: { interviewId: interview.id },
+        where: { interviewId: interview.id, orgId: interview.orgId },
         select: { candidateId: true, reviewerId: true, status: true },
       }),
     ]);

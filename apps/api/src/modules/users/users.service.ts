@@ -54,13 +54,14 @@ export class UsersService {
   const user = await this.prisma.user.findFirst({ where: { id: userId, orgId } });
   if (!user) throw new NotFoundException('User not found');
 
-  return this.prisma.user.update({
-    where: { id: userId },
+  await this.prisma.user.updateMany({
+    where: { id: userId, orgId },
     data: {
       ...(dto.name ? { name: dto.name } : {}),
       ...(dto.role ? { role: dto.role } : {}),
       ...(dto.timezone ? { timezone: dto.timezone } : {}),
     },
   });
+  return this.prisma.user.findFirst({ where: { id: userId, orgId } });
 }
 }

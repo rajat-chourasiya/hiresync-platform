@@ -176,10 +176,10 @@ async handleCopilotAsk(
   }
 
   const analysis = await prisma.aiResumeAnalysis.findFirst({
-    where: { jobId: interview.jobId, candidateId: data.candidateId },
+    where: { jobId: interview.jobId, candidateId: data.candidateId, orgId: interview.orgId },
     orderBy: { createdAt: 'desc' },
   });
-  const job = await prisma.job.findUnique({ where: { id: interview.jobId } });
+  const job = await prisma.job.findFirst({ where: { id: interview.jobId, orgId: interview.orgId } });
 
   try {
   const prompt = buildCopilotPrompt(

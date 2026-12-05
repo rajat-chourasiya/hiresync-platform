@@ -12,14 +12,19 @@ export class CandidatePortalController {
 
   @Get('me')
   me(@Req() req: any) {
-    return this.prisma.candidateProfile.findUnique({ where: { id: req.candidate.candidateId } });
+    return this.prisma.candidateProfile.findFirst({
+      where: { id: req.candidate.candidateId, orgId: req.candidate.orgId },
+    });
   }
 
   @Patch('me/timezone')
-  updateMyTimezone(@Req() req: any, @Body() dto: UpdateTimezoneDto) {
-    return this.prisma.candidateProfile.update({
-      where: { id: req.candidate.candidateId },
+  async updateMyTimezone(@Req() req: any, @Body() dto: UpdateTimezoneDto) {
+    await this.prisma.candidateProfile.updateMany({
+      where: { id: req.candidate.candidateId, orgId: req.candidate.orgId },
       data: { timezone: dto.timezone },
+    });
+    return this.prisma.candidateProfile.findFirst({
+      where: { id: req.candidate.candidateId, orgId: req.candidate.orgId },
       select: { id: true, name: true, email: true, timezone: true },
     });
   }
