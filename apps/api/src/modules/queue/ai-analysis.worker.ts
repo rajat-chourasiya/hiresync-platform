@@ -1,4 +1,4 @@
-import { Worker } from 'bullmq';
+import { UnrecoverableError, Worker } from 'bullmq';
 import { Logger } from '@nestjs/common';
 import { aiAnalysisConnection } from './ai-analysis.queue';
 import { PrismaClient } from '@prisma/client';
@@ -19,21 +19,43 @@ async function fetchResumeAsBase64(resumeUrl: string): Promise<string> {
 export const aiAnalysisWorker = new Worker(
   'ai-analysis',
   async (job) => {
-    const { applicationId } = job.data as { applicationId: string };
+    const { applicationId, orgId } = job.data as { applicationId: string; orgId?: string };
 
-    const existing = await prisma.aiResumeAnalysis.findUnique({ where: { applicationId } });
+    if (!orgId) {
+      logger.error(`Rejecting ai-analysis job ${job.id}: missing orgId for application ${applicationId}`);
+      throw new UnrecoverableError('Missing orgId in ai-analysis job payload');
+    }
+
+    const existing = await prisma.aiResumeAnalysis.findFirst({
+      where: { applicationId, orgId },
+    });
     if (existing) {
       logger.log(`Skipping ${applicationId} — already analyzed`);
       return;
     }
 
-    const application = await prisma.application.findUnique({
-      where: { id: applicationId },
+    const application = await prisma.application.findFirst({
+      where: { id: applicationId, orgId },
       include: { job: true, candidate: true },
     });
-    if (!application) return;
+    if (!application || application.job.orgId !== orgId || application.candidate.orgId !== orgId) {
+      logger.error(`Org isolation mismatch or missing application ${applicationId} for org ${orgId}`);
+      await prisma.auditLog.create({
+        data: {
+          orgId,
+          action: 'worker.org_isolation_blocked',
+          resourceType: 'Application',
+          resourceId: applicationId,
+          metadata: { queue: 'ai-analysis', jobId: job.id ?? null },
+        },
+      }).catch(() => undefined);
+      throw new UnrecoverableError(`Application ${applicationId} not found in org ${orgId}`);
+    }
 
-    await prisma.application.update({ where: { id: applicationId }, data: { aiAnalysisStatus: 'processing' } });
+    await prisma.application.updateMany({
+      where: { id: applicationId, orgId },
+      data: { aiAnalysisStatus: 'processing' },
+    });
 
     const resumeBase64 = await fetchResumeAsBase64(application.candidate.resumeUrl as string);
     const jdBlock = buildJobDescriptionBlock(application.job.title, application.job.description, application.job.skills);

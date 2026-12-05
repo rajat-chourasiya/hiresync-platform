@@ -53,8 +53,15 @@ async schedule(orgId: string, dto: ScheduleInterviewDto) {
   const roomId = crypto.randomBytes(8).toString('hex');
   const candidateIds = applications.map((a) => a.candidateId);
 
-  const job = await this.prisma.job.findUnique({ where: { id: applications[0].jobId } });
+  const job = await this.prisma.job.findFirst({ where: { id: applications[0].jobId, orgId } });
   if (!job) throw new NotFoundException('Job not found');
+
+  const orgInterviewers = await this.prisma.user.findMany({
+    where: { id: { in: dto.interviewerIds }, orgId },
+  });
+  if (orgInterviewers.length !== dto.interviewerIds.length) {
+    throw new BadRequestException('One or more interviewers do not belong to this organization');
+  }
 
   const interview = await this.prisma.interview.create({
     data: {
@@ -97,7 +104,7 @@ async schedule(orgId: string, dto: ScheduleInterviewDto) {
 }
 
 
-  const interviewers = await this.prisma.user.findMany({ where: { id: { in: dto.interviewerIds } } });
+  const interviewers = orgInterviewers;
 for (const interviewer of interviewers) {
   const magicLink = await this.generateInterviewerMagicLink(interview.id, interviewer.id);
   const questionsLink = await this.generateQuestionsReviewLink(interview.id, interviewer.id, uniqueApplications[0].candidateId);
@@ -118,7 +125,11 @@ for (const interviewer of interviewers) {
   const interview = await this.prisma.interview.findFirst({ where: { id: interviewId, orgId } });
   if (!interview) throw new NotFoundException('Interview not found');
 
-  return this.prisma.interview.update({ where: { id: interviewId }, data: { enabledTools: tools } });
+  await this.prisma.interview.updateMany({
+    where: { id: interviewId, orgId },
+    data: { enabledTools: tools },
+  });
+  return this.prisma.interview.findFirst({ where: { id: interviewId, orgId } });
 }
 
 
@@ -331,16 +342,17 @@ async reschedule(orgId: string, interviewId: string, dto: RescheduleInterviewDto
     data: { revokedAt: new Date() },
   });
 
-  const updated = await this.prisma.interview.update({
-    where: { id: interviewId },
+  await this.prisma.interview.updateMany({
+    where: { id: interviewId, orgId },
     data: { scheduledStart: newStart, scheduledEnd: newEnd, status: 'scheduled' },
   });
+  const updated = await this.prisma.interview.findFirst({ where: { id: interviewId, orgId } });
 
   await syncInterviewLifecycle(this.prisma, interviewId);
 
-  const job = await this.prisma.job.findUnique({ where: { id: interview.jobId } });
-  const candidates = await this.prisma.candidateProfile.findMany({ where: { id: { in: interview.candidateIds } } });
-  const interviewers = await this.prisma.user.findMany({ where: { id: { in: interview.interviewerIds } } });
+  const job = await this.prisma.job.findFirst({ where: { id: interview.jobId, orgId } });
+  const candidates = await this.prisma.candidateProfile.findMany({ where: { id: { in: interview.candidateIds }, orgId } });
+  const interviewers = await this.prisma.user.findMany({ where: { id: { in: interview.interviewerIds }, orgId } });
 
   for (const candidate of candidates) {
   const magicLink = await this.generateCandidateMagicLink(interviewId, candidate.id);
@@ -370,14 +382,17 @@ async cancel(orgId: string, interviewId: string, dto: CancelInterviewDto) {
     data: { revokedAt: new Date() },
   });
 
-  const updated = await this.prisma.interview.update({ where: { id: interviewId }, data: { status: 'cancelled' } });
+  await this.prisma.interview.updateMany({
+    where: { id: interviewId, orgId },
+    data: { status: 'cancelled' },
+  });
+  const updated = await this.prisma.interview.findFirst({ where: { id: interviewId, orgId } });
 
- 
   await syncInterviewLifecycle(this.prisma, interviewId);
 
-  const job = await this.prisma.job.findUnique({ where: { id: interview.jobId } });
-  const candidates = await this.prisma.candidateProfile.findMany({ where: { id: { in: interview.candidateIds } } });
-  const interviewers = await this.prisma.user.findMany({ where: { id: { in: interview.interviewerIds } } });
+  const job = await this.prisma.job.findFirst({ where: { id: interview.jobId, orgId } });
+  const candidates = await this.prisma.candidateProfile.findMany({ where: { id: { in: interview.candidateIds }, orgId } });
+  const interviewers = await this.prisma.user.findMany({ where: { id: { in: interview.interviewerIds }, orgId } });
 
   for (const candidate of candidates) {
     await this.emailService.sendInterviewCancellation(candidate.email, candidate.name, job?.title ?? '', dto.reason);
