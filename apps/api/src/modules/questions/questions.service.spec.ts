@@ -39,7 +39,6 @@ describe('QuestionsService (AI Question Set Generation)', () => {
       {} as CodeExecutionService,
       emailService as unknown as EmailService,
       interviewsService as unknown as InterviewsService,
-      undefined,
     );
   });
 

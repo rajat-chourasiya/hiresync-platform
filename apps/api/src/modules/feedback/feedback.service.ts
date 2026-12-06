@@ -4,10 +4,14 @@ import { SubmitInterviewerFeedbackDto } from '../hiring-pipeline/dto/submit-inte
 import { STAGE1_INTERVIEWER_CRITERIA, computeWeightedScore } from '../hiring-pipeline/constants/pipeline-criteria';
 import { Prisma } from '@prisma/client';
 import { syncInterviewLifecycle } from '../../common/helpers/interview-status';
+import { RoundProgressionService } from '../rounds/round-progression.service';
 
 @Injectable()
 export class FeedbackService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private roundProgressionService: RoundProgressionService,
+  ) {}
 
   async submit(orgId: string, interviewId: string, interviewerId: string, dto: SubmitInterviewerFeedbackDto) {
     const interview = await this.prisma.interview.findFirst({ where: { id: interviewId, orgId } });
@@ -52,6 +56,14 @@ const feedback = await this.prisma.feedback.create({
 });
 
     await syncInterviewLifecycle(this.prisma, interviewId);
+
+    if (interview.roundTemplateId) {
+      await this.roundProgressionService.tryAutoEvaluateFromInterview(
+        orgId,
+        interview,
+        dto.candidateId,
+      );
+    }
 
     return feedback;
   }

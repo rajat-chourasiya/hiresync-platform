@@ -1,4 +1,11 @@
-import { Injectable, NotFoundException, ConflictException, BadRequestException, UnauthorizedException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+  BadRequestException,
+  UnauthorizedException,
+  Logger,
+} from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
 import { ScheduleInterviewDto, VALID_TOOLS } from './dto/schedule-interview.dto';
 import * as crypto from 'crypto';
@@ -6,23 +13,17 @@ import { EmailService } from '../email/email.service';
 import { RescheduleInterviewDto } from './dto/reschedule-interview.dto';
 import { CancelInterviewDto } from './dto/cancel-interview.dto';
 import { deriveInterviewStatus, expectedFeedbackCount, InterviewLike, syncInterviewLifecycle } from '../../common/helpers/interview-status';
+import { BLOCKED_APPLICATION_STATUSES } from '../rounds/constants/round-types';
 
 @Injectable()
 export class InterviewsService {
+  private readonly logger = new Logger(InterviewsService.name);
+
   constructor(private prisma: PrismaService, private emailService: EmailService) {}
 
 async schedule(orgId: string, dto: ScheduleInterviewDto) {
-  if (dto.interviewType === 'single_candidate' && dto.applicationIds.length !== 1) {
-    throw new BadRequestException('single_candidate interviews must have exactly one candidate');
-  }
-  if (dto.interviewType === 'group_discussion' && dto.applicationIds.length < 2) {
-    throw new BadRequestException('group_discussion requires at least 2 candidates');
-  }
-
-  const tools = dto.enabledTools?.length ? dto.enabledTools : ['chat', 'video'];
-  const invalidTools = tools.filter((t) => !VALID_TOOLS.includes(t));
-  if (invalidTools.length > 0) {
-    throw new BadRequestException(`Invalid tools: ${invalidTools.join(', ')}`);
+  if (!dto.applicationIds || dto.applicationIds.length === 0) {
+    throw new BadRequestException('applicationIds must not be empty');
   }
 
   const applications = await this.prisma.application.findMany({
@@ -33,11 +34,129 @@ async schedule(orgId: string, dto: ScheduleInterviewDto) {
     throw new NotFoundException('One or more applications not found');
   }
 
-  const notShortlisted = applications.filter((a) => a.status !== 'shortlisted');
-  if (notShortlisted.length > 0) {
-    throw new BadRequestException(
-      `Cannot schedule interview: candidates must be shortlisted first (found status: ${notShortlisted.map((a) => a.status).join(', ')})`,
-    );
+  const jobId = applications[0].jobId;
+  if (applications.some((a) => a.jobId !== jobId)) {
+    throw new BadRequestException('All applications must belong to the same job');
+  }
+
+  const job = await this.prisma.job.findFirst({ where: { id: jobId, orgId } });
+  if (!job) throw new NotFoundException('Job not found');
+
+  const roundCount = await this.prisma.roundTemplate.count({
+    where: { jobId: job.id, orgId },
+  });
+  const hasRounds = roundCount > 0;
+
+  let template: Awaited<ReturnType<typeof this.prisma.roundTemplate.findFirst>> = null;
+  let interviewType = dto.interviewType ?? 'single_candidate';
+  let interviewerIds = dto.interviewerIds ?? [];
+
+  if (hasRounds) {
+    if (!dto.roundTemplateId) {
+      throw new BadRequestException('roundTemplateId is required for jobs with defined rounds');
+    }
+
+    template = await this.prisma.roundTemplate.findFirst({
+      where: { id: dto.roundTemplateId, orgId },
+    });
+    if (!template) throw new NotFoundException('RoundTemplate not found');
+    if (template.jobId !== job.id) {
+      throw new BadRequestException('Applications do not belong to the round template job');
+    }
+    if (template.isAiOnly) {
+      throw new BadRequestException('AI-only rounds cannot be scheduled as live interviews');
+    }
+
+    const derivedType =
+      template.candidateMode === 'group' ? 'group_discussion' : 'single_candidate';
+    if (dto.interviewType && dto.interviewType !== derivedType) {
+      throw new BadRequestException(
+        `interviewType "${dto.interviewType}" disagrees with template candidateMode "${template.candidateMode}"`,
+      );
+    }
+    interviewType = derivedType;
+
+    if (template.candidateMode === 'single' && applications.length !== 1) {
+      throw new BadRequestException('single_candidate interviews must have exactly one candidate');
+    }
+    if (template.candidateMode === 'group') {
+      const min = template.minGroupSize ?? 2;
+      const max = template.maxGroupSize ?? Number.MAX_SAFE_INTEGER;
+      if (applications.length < min || applications.length > max) {
+        throw new BadRequestException(
+          `Group round requires between ${min} and ${max} candidates (received ${applications.length})`,
+        );
+      }
+    }
+
+    // Per-application & CandidateRound eligibility checks
+    const candidateRounds = await this.prisma.candidateRound.findMany({
+      where: {
+        orgId,
+        roundTemplateId: template.id,
+        applicationId: { in: dto.applicationIds },
+      },
+    });
+    const roundByApp = new Map(candidateRounds.map((cr) => [cr.applicationId, cr]));
+    const failures: string[] = [];
+
+    for (const app of applications) {
+      if ((BLOCKED_APPLICATION_STATUSES as readonly string[]).includes(app.status)) {
+        failures.push(`${app.candidate.name} (${app.id}): application is ${app.status}`);
+        continue;
+      }
+      const cr = roundByApp.get(app.id);
+      if (!cr) {
+        failures.push(`${app.candidate.name} (${app.id}): no CandidateRound for this round`);
+      } else if (cr.status !== 'unlocked') {
+        failures.push(`${app.candidate.name} (${app.id}): round status is "${cr.status}", expected "unlocked"`);
+      } else if (cr.interviewId) {
+        failures.push(`${app.candidate.name} (${app.id}): round is already linked to an interview`);
+      }
+    }
+
+    if (failures.length > 0) {
+      throw new BadRequestException(`Cannot schedule interview: ${failures.join('; ')}`);
+    }
+
+    if (interviewerIds.length === 0) {
+      interviewerIds = template.assignedInterviewerIds ?? [];
+    }
+  } else {
+    // Legacy job without rounds
+    if (!dto.interviewType) {
+      throw new BadRequestException('interviewType is required');
+    }
+    if (interviewType === 'single_candidate' && dto.applicationIds.length !== 1) {
+      throw new BadRequestException('single_candidate interviews must have exactly one candidate');
+    }
+    if (interviewType === 'group_discussion' && dto.applicationIds.length < 2) {
+      throw new BadRequestException('group_discussion requires at least 2 candidates');
+    }
+
+    const notShortlisted = applications.filter((a) => a.status !== 'shortlisted');
+    if (notShortlisted.length > 0) {
+      throw new BadRequestException(
+        `Cannot schedule interview: candidates must be shortlisted first (found status: ${notShortlisted.map((a) => a.status).join(', ')})`,
+      );
+    }
+  }
+
+  if (interviewerIds.length === 0) {
+    throw new BadRequestException('At least one interviewerId is required');
+  }
+
+  const templateTools = Array.isArray((template?.config as any)?.tools)
+    ? ((template?.config as any).tools as string[])
+    : undefined;
+  const tools = dto.enabledTools?.length
+    ? dto.enabledTools
+    : templateTools?.length
+      ? templateTools
+      : ['chat', 'video'];
+  const invalidTools = tools.filter((t) => !VALID_TOOLS.includes(t));
+  if (invalidTools.length > 0) {
+    throw new BadRequestException(`Invalid tools: ${invalidTools.join(', ')}`);
   }
 
   const start = new Date(dto.scheduledStart);
@@ -45,74 +164,131 @@ async schedule(orgId: string, dto: ScheduleInterviewDto) {
   if (start <= new Date()) throw new BadRequestException('Interview cannot be scheduled in the past');
   if (end <= start) throw new BadRequestException('scheduledEnd must be after scheduledStart');
 
-  const conflicts = await this.prisma.interview.findMany({
-    where: { orgId, interviewerIds: { hasSome: dto.interviewerIds }, status: { notIn: ['cancelled'] }, scheduledStart: { lt: end }, scheduledEnd: { gt: start } },
-  });
-  if (conflicts.length > 0) throw new ConflictException('One or more interviewers have a scheduling conflict');
-
-  const roomId = crypto.randomBytes(8).toString('hex');
-  const candidateIds = applications.map((a) => a.candidateId);
-
-  const job = await this.prisma.job.findFirst({ where: { id: applications[0].jobId, orgId } });
-  if (!job) throw new NotFoundException('Job not found');
-
   const orgInterviewers = await this.prisma.user.findMany({
-    where: { id: { in: dto.interviewerIds }, orgId },
+    where: { id: { in: interviewerIds }, orgId },
   });
-  if (orgInterviewers.length !== dto.interviewerIds.length) {
+  if (orgInterviewers.length !== interviewerIds.length) {
     throw new BadRequestException('One or more interviewers do not belong to this organization');
   }
 
-  const interview = await this.prisma.interview.create({
-    data: {
-      orgId, jobId: job.id, interviewType: dto.interviewType,
-      roundType: dto.roundType ?? 'technical_interview',
-      candidateIds,
-      interviewerIds: dto.interviewerIds, enabledTools: tools,
-      scheduledStart: start, scheduledEnd: end, roomId, status: 'scheduled',
-    },
-  });
+  const candidateIds = applications.map((a) => a.candidateId);
 
-  await this.prisma.application.updateMany({
-    where: { id: { in: dto.applicationIds } },
-    data: { status: 'interview_scheduled' },
-  });
-
-  // Link matching human CandidateRound rows to this Interview
-  await this.prisma.candidateRound.updateMany({
+  const interviewerConflicts = await this.prisma.interview.findMany({
     where: {
       orgId,
-      applicationId: { in: dto.applicationIds },
-      interviewId: null,
-      status: { in: ['unlocked', 'in_progress'] },
-      roundTemplate: {
-        jobId: job.id,
-        roundType: interview.roundType,
-        isAiOnly: false,
-      },
+      interviewerIds: { hasSome: interviewerIds },
+      status: { notIn: ['cancelled'] },
+      scheduledStart: { lt: end },
+      scheduledEnd: { gt: start },
     },
-    data: { interviewId: interview.id },
+  });
+  if (interviewerConflicts.length > 0) {
+    throw new ConflictException('One or more interviewers have a scheduling conflict');
+  }
+
+  const candidateConflicts = await this.prisma.interview.findMany({
+    where: {
+      orgId,
+      candidateIds: { hasSome: candidateIds },
+      status: { notIn: ['cancelled'] },
+      scheduledStart: { lt: end },
+      scheduledEnd: { gt: start },
+    },
+  });
+  if (candidateConflicts.length > 0) {
+    throw new ConflictException('One or more candidates already have an overlapping interview');
+  }
+
+  const roomId = crypto.randomBytes(8).toString('hex');
+
+  const interview = await this.prisma.$transaction(async (tx) => {
+    const created = await tx.interview.create({
+      data: {
+        orgId,
+        jobId: job.id,
+        roundTemplateId: template?.id ?? null,
+        interviewType,
+        roundType: template?.roundType ?? dto.roundType ?? 'technical_interview',
+        candidateIds,
+        interviewerIds,
+        enabledTools: tools,
+        scheduledStart: start,
+        scheduledEnd: end,
+        roomId,
+        status: 'scheduled',
+      },
+    });
+
+    if (template) {
+      const updated = await tx.candidateRound.updateMany({
+        where: {
+          orgId,
+          roundTemplateId: template.id,
+          applicationId: { in: dto.applicationIds },
+          status: 'unlocked',
+          interviewId: null,
+        },
+        data: {
+          status: 'in_progress',
+          interviewId: created.id,
+          startedAt: new Date(),
+          updatedBy: 'system',
+        },
+      });
+      if (updated.count !== dto.applicationIds.length) {
+        throw new ConflictException(
+          'One or more candidate rounds were already scheduled or modified concurrently',
+        );
+      }
+    } else {
+      await tx.application.updateMany({
+        where: { id: { in: dto.applicationIds }, orgId },
+        data: { status: 'interview_scheduled' },
+      });
+    }
+
+    return created;
   });
 
+  // Best-effort notifications after commit
+  try {
+    const uniqueApplications = Array.from(new Map(applications.map((a) => [a.candidateId, a])).values());
+    for (const application of uniqueApplications) {
+      const magicLink = await this.generateCandidateMagicLink(interview.id, application.candidateId);
+      await this.emailService.sendCandidateInterviewInvite(
+        application.candidate.email,
+        application.candidate.name,
+        job.title,
+        start,
+        magicLink,
+        application.candidate.timezone,
+      );
+    }
 
-  const uniqueApplications = Array.from(new Map(applications.map((a) => [a.candidateId, a])).values());
-  for (const application of uniqueApplications) {
-  const magicLink = await this.generateCandidateMagicLink(interview.id, application.candidateId);
-  await this.emailService.sendCandidateInterviewInvite(
-    application.candidate.email, application.candidate.name, job.title, start, magicLink, application.candidate.timezone,
-  );
-}
-
-
-  const interviewers = orgInterviewers;
-for (const interviewer of interviewers) {
-  const magicLink = await this.generateInterviewerMagicLink(interview.id, interviewer.id);
-  const questionsLink = await this.generateQuestionsReviewLink(interview.id, interviewer.id, uniqueApplications[0].candidateId);
-  const candidateNames = uniqueApplications.map((a) => a.candidate.name).join(', ');
-  await this.emailService.sendInterviewerAssignment(
-    interviewer.email, interviewer.name ?? interviewer.email, job.title, candidateNames, start, magicLink, questionsLink, interviewer.timezone,
-  );
-}
+    for (const interviewer of orgInterviewers) {
+      const magicLink = await this.generateInterviewerMagicLink(interview.id, interviewer.id);
+      const questionsLink = await this.generateQuestionsReviewLink(
+        interview.id,
+        interviewer.id,
+        uniqueApplications[0].candidateId,
+      );
+      const candidateNames = uniqueApplications.map((a) => a.candidate.name).join(', ');
+      await this.emailService.sendInterviewerAssignment(
+        interviewer.email,
+        interviewer.name ?? interviewer.email,
+        job.title,
+        candidateNames,
+        start,
+        magicLink,
+        questionsLink,
+        interviewer.timezone,
+      );
+    }
+  } catch (err) {
+    this.logger.warn(
+      `Post-schedule notification failed for interview ${interview.id}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 
   return interview;
 }
@@ -386,6 +562,22 @@ async cancel(orgId: string, interviewId: string, dto: CancelInterviewDto) {
     where: { id: interviewId, orgId },
     data: { status: 'cancelled' },
   });
+
+  if (interview.roundTemplateId) {
+    await this.prisma.candidateRound.updateMany({
+      where: {
+        orgId,
+        interviewId,
+        status: 'in_progress',
+      },
+      data: {
+        status: 'unlocked',
+        interviewId: null,
+        statusReason: dto.reason ?? 'interview_cancelled',
+      },
+    });
+  }
+
   const updated = await this.prisma.interview.findFirst({ where: { id: interviewId, orgId } });
 
   await syncInterviewLifecycle(this.prisma, interviewId);
