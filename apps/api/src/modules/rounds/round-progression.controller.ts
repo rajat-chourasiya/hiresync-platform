@@ -49,6 +49,16 @@ class CompleteAiRoundDto {
   result!: 'passed' | 'failed';
 }
 
+class ResolveSplitDecisionDto {
+  @ApiProperty({ enum: ['passed', 'failed'], example: 'passed' })
+  @IsIn(['passed', 'failed'])
+  decision!: 'passed' | 'failed';
+
+  @ApiProperty({ example: 'Senior interviewer strong hire outweighs minor concern' })
+  @IsString()
+  reason!: string;
+}
+
 // ─── Candidate routes ────────────────────────────────────────────────────────
 
 @ApiTags('candidate-rounds')
@@ -125,6 +135,25 @@ export class StaffRoundProgressionController {
       req.user.orgId,
       candidateRoundId,
       dto.evaluations,
+      req.user.sub,
+    );
+  }
+
+  @Post('rounds/candidate-rounds/:candidateRoundId/resolve')
+  @RequirePermission('applications.review')
+  @ApiOperation({ summary: 'Resolve a split_decision human round' })
+  @ApiParam({ name: 'candidateRoundId', description: 'CandidateRound ID' })
+  @ApiResponse({ status: 201, description: 'Split decision resolved and outcome applied' })
+  resolveSplitDecision(
+    @Req() req: any,
+    @Param('candidateRoundId') candidateRoundId: string,
+    @Body() dto: ResolveSplitDecisionDto,
+  ) {
+    return this.progressionService.resolveSplitDecision(
+      req.user.orgId,
+      candidateRoundId,
+      dto.decision,
+      dto.reason,
       req.user.sub,
     );
   }

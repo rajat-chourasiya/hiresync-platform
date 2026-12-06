@@ -58,17 +58,20 @@ export async function syncInterviewLifecycle(prisma: PrismaClient, interviewId: 
     changed = true;
   }
 
-  const applicationStatus = APPLICATION_STATUS_FOR[next];
-  if (applicationStatus) {
-    await prisma.application.updateMany({
-      where: {
-        orgId: interview.orgId,
-        jobId: interview.jobId,
-        candidateId: { in: interview.candidateIds },
-        status: { in: APPLICATION_INTERVIEW_STATUSES.filter((s) => s !== applicationStatus) },
-      },
-      data: { status: applicationStatus },
-    });
+  // Mirror Application.status only for legacy interviews without a RoundTemplate
+  if (!interview.roundTemplateId) {
+    const applicationStatus = APPLICATION_STATUS_FOR[next];
+    if (applicationStatus) {
+      await prisma.application.updateMany({
+        where: {
+          orgId: interview.orgId,
+          jobId: interview.jobId,
+          candidateId: { in: interview.candidateIds },
+          status: { in: APPLICATION_INTERVIEW_STATUSES.filter((s) => s !== applicationStatus) },
+        },
+        data: { status: applicationStatus },
+      });
+    }
   }
 
   return { status: next, changed };

@@ -309,6 +309,98 @@ export class RoundProgressionService {
     });
   }
 
+  // ─── Auto-evaluate human round from submitted interview feedbacks ─────────
+
+  async tryAutoEvaluateFromInterview(
+    orgId: string,
+    interview: { id: string; interviewerIds: string[] },
+    candidateId: string,
+  ) {
+    const candidateRound = await this.prisma.candidateRound.findFirst({
+      where: { orgId, interviewId: interview.id, candidateId },
+      include: { roundTemplate: true },
+    });
+    if (!candidateRound || candidateRound.status !== 'in_progress') return null;
+
+    const total = interview.interviewerIds.length;
+    if (total === 0) return null;
+
+    const feedbacks = await this.prisma.feedback.findMany({
+      where: {
+        interviewId: interview.id,
+        candidateId,
+        interviewerId: { in: interview.interviewerIds },
+      },
+      select: { interviewerId: true, recommendation: true },
+    });
+
+    if (feedbacks.length < total) return null;
+
+    const positives = feedbacks.filter(
+      (f) => f.recommendation && ['strong_hire', 'hire'].includes(f.recommendation),
+    ).length;
+    const holds = feedbacks.filter((f) => f.recommendation === 'hold').length;
+    const rule = candidateRound.roundTemplate.approvalRule;
+
+    let finalStatus: 'passed' | 'failed' | 'split_decision';
+    if (rule === 'ANY_ONE_APPROVES') {
+      finalStatus = positives >= 1 ? 'passed' : 'failed';
+    } else if (rule === 'MAJORITY') {
+      finalStatus = positives > total / 2 ? 'passed' : 'failed';
+    } else {
+      // ALL_MUST_APPROVE
+      if (positives === total) finalStatus = 'passed';
+      else if (positives === 0 && holds === 0) finalStatus = 'failed';
+      else finalStatus = 'split_decision';
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await this.transition(candidateRound, finalStatus, {
+        actor: 'system',
+        tx,
+      });
+      await this.applyOutcome(
+        orgId,
+        updated,
+        candidateRound.roundTemplate,
+        'system',
+        tx,
+      );
+      return updated;
+    });
+  }
+
+  // ─── Staff: resolve a split_decision human round ─────────────────────────
+
+  async resolveSplitDecision(
+    orgId: string,
+    candidateRoundId: string,
+    decision: 'passed' | 'failed',
+    reason: string,
+    actor: string,
+  ) {
+    const candidateRound = await this.prisma.candidateRound.findFirst({
+      where: { id: candidateRoundId, orgId },
+      include: { roundTemplate: true },
+    });
+    if (!candidateRound) throw new NotFoundException('CandidateRound not found');
+    if (candidateRound.status !== 'split_decision') {
+      throw new BadRequestException(
+        `Cannot resolve round with status "${candidateRound.status}" — expected "split_decision"`,
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await this.transition(candidateRound, decision, {
+        actor,
+        reason: reason || 'split_resolved',
+        tx,
+      });
+      await this.applyOutcome(orgId, updated, candidateRound.roundTemplate, actor, tx);
+      return updated;
+    });
+  }
+
   // ─── Unlock the next round after current is passed ───────────────────────
 
   async unlockNextRound(
