@@ -258,4 +258,48 @@ export class RoundsService {
       orderBy: { roundNumber: 'asc' },
     });
   }
+
+  async getRoundPool(orgId: string, jobId: string, roundTemplateId: string) {
+    const template = await this.prisma.roundTemplate.findFirst({
+      where: { id: roundTemplateId, jobId, orgId },
+    });
+    if (!template) throw new NotFoundException('RoundTemplate not found');
+
+    const pool = await this.prisma.candidateRound.findMany({
+      where: {
+        orgId,
+        roundTemplateId,
+        status: 'unlocked',
+        interviewId: null,
+      },
+      include: {
+        application: {
+          select: {
+            id: true,
+            status: true,
+            createdAt: true,
+            aiResumeAnalysis: {
+              select: { tier: true, matchScore: true },
+            },
+          },
+        },
+        candidateProfile: {
+          select: { id: true, name: true },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return pool.map((cr) => ({
+      candidateRoundId: cr.id,
+      applicationId: cr.applicationId,
+      candidateId: cr.candidateId,
+      name: cr.candidateProfile.name,
+      tier: cr.application.aiResumeAnalysis?.tier ?? null,
+      matchScore: cr.application.aiResumeAnalysis?.matchScore
+        ? Number(cr.application.aiResumeAnalysis.matchScore)
+        : null,
+      appliedAt: cr.application.createdAt,
+    }));
+  }
 }
