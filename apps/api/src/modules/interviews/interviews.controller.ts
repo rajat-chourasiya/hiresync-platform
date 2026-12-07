@@ -1,5 +1,5 @@
 import { Controller, Post, Get, Body, Param, UseGuards, Req, NotFoundException, ForbiddenException, Patch, Query } from '@nestjs/common';
-import { ApiBearerAuth } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { InterviewsService } from './interviews.service';
 import { ScheduleInterviewDto } from './dto/schedule-interview.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -9,6 +9,8 @@ import { CandidateAuthGuard } from '../../common/guards/candidate-auth.guard';
 import { VideoService } from '../video/video.service';
 import { RescheduleInterviewDto } from './dto/reschedule-interview.dto';
 import { CancelInterviewDto } from './dto/cancel-interview.dto';
+import { UpdateGroupCandidatesDto } from './dto/update-group-candidates.dto';
+import { MarkNoShowDto } from './dto/mark-no-show.dto';
 
 @Controller('interviews')
 export class InterviewsController {
@@ -55,6 +57,7 @@ export class InterviewsController {
 
     const memberIds = Array.from(new Set([req.user.sub, ...interview.interviewerIds]));
     await this.videoService.createCall(interview.roomId, req.user.sub, memberIds);
+    await this.interviewsService.recordRoomParticipant(interview.id, req.user.sub);
     const token = this.videoService.generateUserToken(req.user.sub);
 
     return { roomId: interview.roomId, token, apiKey: process.env.STREAM_API_KEY };
@@ -75,6 +78,7 @@ export class InterviewsController {
 
     const memberIds = Array.from(new Set([req.candidate.candidateId, ...interview.interviewerIds]));
     await this.videoService.createCall(interview.roomId, req.candidate.candidateId, memberIds);
+    await this.interviewsService.recordRoomParticipant(interview.id, req.candidate.candidateId);
     const token = this.videoService.generateUserToken(req.candidate.candidateId);
     return { roomId: interview.roomId, token, apiKey: process.env.STREAM_API_KEY };
   }
@@ -102,6 +106,7 @@ async joinViaCandidateLink(
 
   const memberIds = Array.from(new Set([verifiedCandidateId, ...interview.interviewerIds]));
   await this.videoService.createCall(interview.roomId, verifiedCandidateId, memberIds);
+  await this.interviewsService.recordRoomParticipant(interview.id, verifiedCandidateId);
   const streamToken = this.videoService.generateUserToken(verifiedCandidateId);
 
   return { roomId: interview.roomId, token: streamToken, apiKey: process.env.STREAM_API_KEY };
@@ -122,6 +127,7 @@ async joinViaInterviewerLink(
 
   const memberIds = Array.from(new Set([verifiedInterviewerId, ...interview.interviewerIds]));
   await this.videoService.createCall(interview.roomId, verifiedInterviewerId, memberIds);
+  await this.interviewsService.recordRoomParticipant(interview.id, verifiedInterviewerId);
   const streamToken = this.videoService.generateUserToken(verifiedInterviewerId);
 
   return { roomId: interview.roomId, token: streamToken, apiKey: process.env.STREAM_API_KEY };
@@ -141,6 +147,33 @@ async joinViaInterviewerLink(
   @ApiBearerAuth()
   cancel(@Req() req: any, @Param('id') id: string, @Body() dto: CancelInterviewDto) {
     return this.interviewsService.cancel(req.user.orgId, id, dto);
+  }
+
+  @Patch(':id/candidates')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermission('interviews.schedule')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Add or remove candidates from a scheduled group interview' })
+  updateGroupCandidates(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Body() dto: UpdateGroupCandidatesDto,
+  ) {
+    return this.interviewsService.updateGroupCandidates(req.user.orgId, id, dto);
+  }
+
+  @Post(':id/candidates/:candidateId/no-show')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermission('interviews.schedule')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Mark a candidate as no-show (fail or reschedule)' })
+  markNoShow(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Param('candidateId') candidateId: string,
+    @Body() dto: MarkNoShowDto,
+  ) {
+    return this.interviewsService.markNoShow(req.user.orgId, id, candidateId, dto, req.user.sub);
   }
 
   @Post('sync-statuses')

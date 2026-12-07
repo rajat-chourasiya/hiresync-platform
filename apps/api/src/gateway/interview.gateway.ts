@@ -71,6 +71,23 @@ export class InterviewGateway implements OnGatewayConnection, OnGatewayDisconnec
 
     user.roomId = data.roomId;
     socket.join(data.roomId);
+
+    // Record join in InterviewRoom.participants for attendance tracking
+    const room = await prisma.interviewRoom.findUnique({
+      where: { interviewId: interview.id },
+      select: { participants: true },
+    });
+    if (!room) {
+      await prisma.interviewRoom.create({
+        data: { interviewId: interview.id, participants: [user.id] },
+      });
+    } else if (!room.participants.includes(user.id)) {
+      await prisma.interviewRoom.update({
+        where: { interviewId: interview.id },
+        data: { participants: { push: user.id } },
+      });
+    }
+
     this.server.to(data.roomId).emit('presence:joined', { userId: user.id, type: user.type });
   }
 
