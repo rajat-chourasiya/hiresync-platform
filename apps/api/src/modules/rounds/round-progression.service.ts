@@ -401,6 +401,219 @@ export class RoundProgressionService {
     });
   }
 
+  // ─── Staff override: fast-track candidate to a later round ───────────────
+
+  async jumpToRound(
+    orgId: string,
+    applicationId: string,
+    dto: { targetRoundNumber: number; reason: string; promoteToShortlisted?: boolean },
+    actor: string,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      const application = await this.assertApplicationActive(orgId, applicationId, tx);
+
+      const templates = await tx.roundTemplate.findMany({
+        where: { jobId: application.jobId, orgId },
+        orderBy: { roundNumber: 'asc' },
+      });
+      const targetTemplate = templates.find(
+        (t) => t.roundNumber === dto.targetRoundNumber,
+      );
+      if (!targetTemplate) {
+        throw new NotFoundException(
+          `RoundTemplate with roundNumber ${dto.targetRoundNumber} not found for this job`,
+        );
+      }
+
+      const candidateRounds = await tx.candidateRound.findMany({
+        where: { applicationId, orgId },
+      });
+      const roundByTemplate = new Map(
+        candidateRounds.map((cr) => [cr.roundTemplateId, cr]),
+      );
+
+      for (const t of templates) {
+        if (t.roundNumber > dto.targetRoundNumber) continue;
+        const cr = roundByTemplate.get(t.id);
+        if (!cr) {
+          throw new BadRequestException(
+            `Missing CandidateRound for round ${t.roundNumber}`,
+          );
+        }
+        if (cr.status === 'in_progress') {
+          throw new BadRequestException(
+            `Round ${t.roundNumber} is currently in_progress and cannot be overridden`,
+          );
+        }
+        if (
+          t.roundNumber === dto.targetRoundNumber &&
+          ['passed', 'failed'].includes(cr.status)
+        ) {
+          throw new BadRequestException(
+            `Target round ${t.roundNumber} is already "${cr.status}"`,
+          );
+        }
+      }
+
+      const skippedRoundNumbers: number[] = [];
+      let skippedGate = false;
+
+      for (const t of templates) {
+        if (t.roundNumber >= dto.targetRoundNumber) continue;
+        const cr = roundByTemplate.get(t.id)!;
+        if (['locked', 'unlocked'].includes(cr.status)) {
+          if (!t.allowSkip) {
+            throw new BadRequestException(
+              `Round ${t.roundNumber} (${t.roundName}) has allowSkip=false and cannot be waived`,
+            );
+          }
+          await this.transition(cr, 'skipped', {
+            actor,
+            reason: 'waived_by_recruiter',
+            tx,
+          });
+          skippedRoundNumbers.push(t.roundNumber);
+          if (t.isShortlistGate) skippedGate = true;
+        }
+      }
+
+      if (skippedGate && dto.promoteToShortlisted !== true) {
+        throw new BadRequestException(
+          'Skipped a shortlist-gate round — promoteToShortlisted: true is required',
+        );
+      }
+
+      const targetCr = roundByTemplate.get(targetTemplate.id)!;
+      const unlockedTarget =
+        targetCr.status === 'locked'
+          ? await this.transition(targetCr, 'unlocked', {
+              actor,
+              reason: 'recruiter_jump_to',
+              tx,
+            })
+          : targetCr;
+
+      if (skippedGate && dto.promoteToShortlisted) {
+        await tx.application.updateMany({
+          where: { id: applicationId, orgId },
+          data: { status: 'shortlisted' },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          orgId,
+          actorId: actor,
+          action: 'candidate_round.overridden',
+          resourceType: 'Application',
+          resourceId: applicationId,
+          metadata: {
+            targetRoundNumber: dto.targetRoundNumber,
+            skippedRoundNumbers,
+            promoteToShortlisted: Boolean(dto.promoteToShortlisted),
+            reason: dto.reason,
+          },
+        },
+      });
+
+      return {
+        applicationId,
+        targetRound: unlockedTarget,
+        skippedRoundNumbers,
+      };
+    });
+  }
+
+  // ─── Staff override: reopen a passed or failed round ─────────────────────
+
+  async reopenRound(
+    orgId: string,
+    applicationId: string,
+    roundNumber: number,
+    reason: string,
+    actor: string,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      const application = await tx.application.findFirst({
+        where: { id: applicationId, orgId },
+      });
+      if (!application) throw new NotFoundException('Application not found');
+      if (['hired', 'suspicious_duplicate'].includes(application.status)) {
+        throw new BadRequestException(
+          `Cannot reopen round for application in status "${application.status}"`,
+        );
+      }
+
+      const candidateRounds = await tx.candidateRound.findMany({
+        where: { applicationId, orgId },
+        include: { roundTemplate: true },
+      });
+
+      const targetCr = candidateRounds.find(
+        (cr) => cr.roundTemplate.roundNumber === roundNumber,
+      );
+      if (!targetCr) {
+        throw new NotFoundException(
+          `CandidateRound for roundNumber ${roundNumber} not found`,
+        );
+      }
+      if (!['passed', 'failed'].includes(targetCr.status)) {
+        throw new BadRequestException(
+          `Only passed or failed rounds can be reopened (current status: "${targetCr.status}")`,
+        );
+      }
+
+      const blockingLater = candidateRounds.find(
+        (cr) =>
+          cr.roundTemplate.roundNumber > roundNumber &&
+          cr.status === 'in_progress',
+      );
+      if (blockingLater) {
+        throw new BadRequestException(
+          `Cannot reopen round ${roundNumber}: later round ${blockingLater.roundTemplate.roundNumber} is already in_progress`,
+        );
+      }
+
+      const previousStatus = targetCr.status;
+      const reopened = await this.transition(targetCr, 'unlocked', {
+        actor,
+        reason,
+        tx,
+      });
+
+      if (targetCr.interviewId) {
+        await tx.candidateRound.updateMany({
+          where: { id: targetCr.id, orgId },
+          data: { interviewId: null },
+        });
+      }
+
+      // If previous failure had rejected/held the application, restore to applied
+      if (
+        previousStatus === 'failed' &&
+        ['rejected', 'on_hold'].includes(application.status)
+      ) {
+        await tx.application.updateMany({
+          where: { id: applicationId, orgId },
+          data: { status: 'applied' },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          orgId,
+          actorId: actor,
+          action: 'candidate_round.reopened',
+          resourceType: 'Application',
+          resourceId: applicationId,
+          metadata: { roundNumber, previousStatus, reason },
+        },
+      });
+
+      return reopened;
+    });
+  }
+
   // ─── Unlock the next round after current is passed ───────────────────────
 
   async unlockNextRound(
