@@ -4,6 +4,7 @@ import {
   Post,
   Body,
   Param,
+  ParseIntPipe,
   Query,
   UseGuards,
   Req,
@@ -20,6 +21,8 @@ import {
 import { IsArray, IsIn, IsString, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 import { RoundProgressionService } from './round-progression.service';
+import { JumpToRoundDto } from './dto/jump-to-round.dto';
+import { ReopenRoundDto } from './dto/reopen-round.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
@@ -153,6 +156,45 @@ export class StaffRoundProgressionController {
       req.user.orgId,
       candidateRoundId,
       dto.decision,
+      dto.reason,
+      req.user.sub,
+    );
+  }
+
+  @Post('applications/:applicationId/rounds/jump-to')
+  @RequirePermission('rounds.override')
+  @ApiOperation({ summary: 'Fast-track a candidate to a target round (skips prior pending rounds)' })
+  @ApiParam({ name: 'applicationId', description: 'Application ID' })
+  @ApiResponse({ status: 201, description: 'Target round unlocked and skipped rounds logged' })
+  jumpToRound(
+    @Req() req: any,
+    @Param('applicationId') applicationId: string,
+    @Body() dto: JumpToRoundDto,
+  ) {
+    return this.progressionService.jumpToRound(
+      req.user.orgId,
+      applicationId,
+      dto,
+      req.user.sub,
+    );
+  }
+
+  @Post('applications/:applicationId/rounds/:roundNumber/reopen')
+  @RequirePermission('rounds.override')
+  @ApiOperation({ summary: 'Reopen a passed or failed round back to unlocked' })
+  @ApiParam({ name: 'applicationId', description: 'Application ID' })
+  @ApiParam({ name: 'roundNumber', description: 'Round number to reopen' })
+  @ApiResponse({ status: 201, description: 'Round reopened to unlocked and logged' })
+  reopenRound(
+    @Req() req: any,
+    @Param('applicationId') applicationId: string,
+    @Param('roundNumber', ParseIntPipe) roundNumber: number,
+    @Body() dto: ReopenRoundDto,
+  ) {
+    return this.progressionService.reopenRound(
+      req.user.orgId,
+      applicationId,
+      roundNumber,
       dto.reason,
       req.user.sub,
     );

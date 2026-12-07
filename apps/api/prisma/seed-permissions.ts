@@ -24,6 +24,7 @@ const PERMISSIONS = [
   { name: 'users.create',          resource: 'users',        action: 'create' },
   { name: 'users.update',          resource: 'users',        action: 'update' },
   { name: 'roles.manage',          resource: 'roles',        action: 'manage' },
+  { name: 'rounds.override',       resource: 'rounds',       action: 'override' },
 ];
 
 async function main() {

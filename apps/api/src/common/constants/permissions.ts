@@ -6,6 +6,7 @@ export const ROLE_PERMISSIONS: Record<string, string[]> = {
     'interviews.schedule', 'interviews.view_all',
     'users.create', 'users.update',
     'roles.manage',
+    'rounds.override',
   ],
   interviewer: [
     'interviews.view_own', 'interviews.join_own',
