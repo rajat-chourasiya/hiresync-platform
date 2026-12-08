@@ -235,7 +235,7 @@ describe('Phase 5: AI Assessment Foundation & Question Bank', () => {
     expect(prisma._tx.sectionAttempt.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
-          status: 'not_started',
+          status: 'in_progress',
           durationSeconds: 1800,
         }),
       }),
