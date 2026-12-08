@@ -11,6 +11,13 @@ import { PrismaService } from '../../database/prisma.service';
 import { RoundProgressionService } from '../rounds/round-progression.service';
 import { seededShuffle } from '../../common/helpers/seeded-shuffle';
 import { UpsertAssessmentDto } from './dto/upsert-assessment.dto';
+import { SaveMcqAnswerDto } from './dto/save-mcq-answer.dto';
+import {
+  enqueueAssessmentGrading,
+  enqueueSectionTimeout,
+} from '../queue/assessment.queue';
+
+export const SAVE_GRACE_MS = 5000;
 
 export const SUPPORTED_ASSESSMENT_LANGUAGES = [
   'python',
@@ -387,8 +394,14 @@ export class AssessmentsService {
               attemptId,
               sectionId: section.id,
               sequence: section.sequence,
-              status: 'not_started',
+              status: section.sequence === 1 ? 'in_progress' : 'not_started',
               durationSeconds: section.durationSeconds,
+              ...(section.sequence === 1
+                ? {
+                    startedAt: now,
+                    endsAt: new Date(now.getTime() + section.durationSeconds * 1000),
+                  }
+                : {}),
               questions: frozenQuestions as unknown as Prisma.InputJsonValue,
               scoring: frozenScoring as unknown as Prisma.InputJsonValue,
             },
@@ -400,6 +413,14 @@ export class AssessmentsService {
           include: { sections: { orderBy: { sequence: 'asc' } } },
         });
       });
+
+      const sec1 = created?.sections.find((s) => s.sequence === 1);
+      if (sec1 && sec1.status === 'in_progress') {
+        await enqueueSectionTimeout(
+          { orgId, sectionAttemptId: sec1.id },
+          sec1.durationSeconds * 1000 + SAVE_GRACE_MS,
+        );
+      }
 
       return this.formatAttemptState(created!, assessment, new Date());
     } catch (err: any) {
@@ -507,5 +528,449 @@ export class AssessmentsService {
       },
       orderBy: { attemptNumber: 'asc' },
     });
+  }
+
+  // ─── Phase 6: Sequential sections, timers, MCQ autosave & submit ─────────
+
+  private async loadOwnedAttemptAndSection(
+    orgId: string,
+    candidateId: string,
+    attemptId: string,
+    sectionId: string,
+  ) {
+    const attempt = await this.prisma.assessmentAttempt.findFirst({
+      where: { id: attemptId, candidateId, orgId },
+      include: {
+        assessment: true,
+        sections: { orderBy: { sequence: 'asc' } },
+      },
+    });
+    if (!attempt) throw new NotFoundException('AssessmentAttempt not found');
+
+    const sectionAttempt = attempt.sections.find(
+      (s) => s.sectionId === sectionId || s.id === sectionId,
+    );
+    if (!sectionAttempt) throw new NotFoundException('SectionAttempt not found');
+
+    return { attempt, sectionAttempt };
+  }
+
+  async finalizeSection(
+    orgId: string,
+    sectionAttemptId: string,
+    targetStatus: 'submitted' | 'auto_submitted',
+  ) {
+    const now = new Date();
+    const result = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.sectionAttempt.findFirst({
+        where: { id: sectionAttemptId, orgId },
+      });
+      if (!existing) throw new NotFoundException('SectionAttempt not found');
+
+      if (['submitted', 'auto_submitted', 'expired'].includes(existing.status)) {
+        return { sectionAttempt: existing, attemptCompleted: false, attemptId: existing.attemptId };
+      }
+
+      const cas = await tx.sectionAttempt.updateMany({
+        where: { id: sectionAttemptId, orgId, status: 'in_progress' },
+        data: { status: targetStatus, submittedAt: now },
+      });
+      if (cas.count === 0) {
+        const fresh = await tx.sectionAttempt.findFirst({ where: { id: sectionAttemptId, orgId } });
+        return { sectionAttempt: fresh!, attemptCompleted: false, attemptId: existing.attemptId, nextSection: null as any };
+      }
+
+      // Finalize any autosaved coding drafts in this section
+      await tx.codingSubmission.updateMany({
+        where: { sectionAttemptId, orgId, isFinal: false },
+        data: { isFinal: true, finalizedAt: now },
+      });
+
+      const allSections = await tx.sectionAttempt.findMany({
+        where: { attemptId: existing.attemptId, orgId },
+        orderBy: { sequence: 'asc' },
+      });
+
+      // TCS NQT auto-advance: if timer expired (auto_submitted), system immediately starts next section
+      let nextSection: { id: string; durationSeconds: number } | null = null;
+      if (targetStatus === 'auto_submitted') {
+        const nextCandidate = allSections.find(
+          (s) => s.sequence === existing.sequence + 1 && s.status === 'not_started',
+        );
+        if (nextCandidate) {
+          const nextStart = existing.endsAt ?? now;
+          const nextEnds = new Date(nextStart.getTime() + nextCandidate.durationSeconds * 1000);
+          const nextCas = await tx.sectionAttempt.updateMany({
+            where: { id: nextCandidate.id, orgId, status: 'not_started' },
+            data: { status: 'in_progress', startedAt: nextStart, endsAt: nextEnds },
+          });
+          if (nextCas.count === 1) {
+            nextSection = { id: nextCandidate.id, durationSeconds: nextCandidate.durationSeconds };
+          }
+        }
+      }
+
+      const refreshedSections = await tx.sectionAttempt.findMany({
+        where: { attemptId: existing.attemptId, orgId },
+      });
+      const allDone = refreshedSections.every((s) =>
+        ['submitted', 'auto_submitted', 'expired'].includes(s.status),
+      );
+
+      let attemptCompleted = false;
+      if (allDone) {
+        const attCas = await tx.assessmentAttempt.updateMany({
+          where: { id: existing.attemptId, orgId, status: 'in_progress' },
+          data: { status: 'submitted', submittedAt: now },
+        });
+        attemptCompleted = attCas.count === 1;
+      }
+
+      const fresh = await tx.sectionAttempt.findFirst({
+        where: { id: sectionAttemptId, orgId },
+      });
+      return { sectionAttempt: fresh!, attemptCompleted, attemptId: existing.attemptId, nextSection };
+    });
+
+    if (result.nextSection) {
+      await enqueueSectionTimeout(
+        { orgId, sectionAttemptId: result.nextSection.id },
+        result.nextSection.durationSeconds * 1000 + SAVE_GRACE_MS,
+      );
+    }
+
+    if (result.attemptCompleted) {
+      await enqueueAssessmentGrading({ orgId, attemptId: result.attemptId });
+    }
+
+    return result.sectionAttempt;
+  }
+
+  private async lazyExpireIfDue(orgId: string, sectionAttempt: any) {
+    if (
+      sectionAttempt.status === 'in_progress' &&
+      sectionAttempt.endsAt &&
+      Date.now() > new Date(sectionAttempt.endsAt).getTime() + SAVE_GRACE_MS
+    ) {
+      return this.finalizeSection(orgId, sectionAttempt.id, 'auto_submitted');
+    }
+    return sectionAttempt;
+  }
+
+  async startSection(
+    orgId: string,
+    candidateId: string,
+    attemptId: string,
+    sectionId: string,
+  ) {
+    const { attempt, sectionAttempt: initialTarget } =
+      await this.loadOwnedAttemptAndSection(orgId, candidateId, attemptId, sectionId);
+
+    const target = await this.lazyExpireIfDue(orgId, initialTarget);
+    const now = new Date();
+
+    // Idempotent if already started or finished
+    if (target.status === 'in_progress') {
+      return {
+        sectionAttemptId: target.id,
+        sectionId: target.sectionId,
+        sequence: target.sequence,
+        status: target.status,
+        startedAt: target.startedAt,
+        endsAt: target.endsAt,
+        serverNow: now,
+        remainingSeconds: target.endsAt
+          ? Math.max(0, Math.floor((new Date(target.endsAt).getTime() - now.getTime()) / 1000))
+          : 0,
+      };
+    }
+    if (['submitted', 'auto_submitted', 'expired'].includes(target.status)) {
+      return {
+        sectionAttemptId: target.id,
+        sectionId: target.sectionId,
+        sequence: target.sequence,
+        status: target.status,
+        startedAt: target.startedAt,
+        endsAt: target.endsAt,
+        submittedAt: target.submittedAt,
+        serverNow: now,
+        remainingSeconds: 0,
+      };
+    }
+
+    // Sequential gate + TCS NQT strict wait until previous section's endsAt
+    if (target.sequence > 1) {
+      const prevRaw = attempt.sections.find((s) => s.sequence === target.sequence - 1);
+      if (!prevRaw) throw new BadRequestException('Previous section missing');
+      const prev = await this.lazyExpireIfDue(orgId, prevRaw);
+
+      if (!['submitted', 'auto_submitted', 'expired'].includes(prev.status)) {
+        throw new BadRequestException(
+          'Previous section must be finished before starting this section',
+        );
+      }
+
+      if (prev.endsAt && now.getTime() < new Date(prev.endsAt).getTime()) {
+        throw new ForbiddenException(
+          'Next section unlocks only after the previous section timer ends',
+        );
+      }
+
+      const prevEndedAt = prev.endsAt ?? prev.submittedAt;
+      const graceMs = (attempt.assessment.sectionStartGraceSeconds ?? 600) * 1000;
+      if (prevEndedAt && now.getTime() > new Date(prevEndedAt).getTime() + graceMs) {
+        await this.prisma.sectionAttempt.updateMany({
+          where: { id: target.id, orgId, status: 'not_started' },
+          data: { status: 'expired', submittedAt: now },
+        });
+        throw new ConflictException('Section start grace period has expired');
+      }
+    }
+
+    const endsAt = new Date(now.getTime() + target.durationSeconds * 1000);
+    const cas = await this.prisma.sectionAttempt.updateMany({
+      where: { id: target.id, orgId, status: 'not_started' },
+      data: { status: 'in_progress', startedAt: now, endsAt },
+    });
+
+    const fresh = await this.prisma.sectionAttempt.findFirst({
+      where: { id: target.id, orgId },
+    });
+    if (!fresh) throw new NotFoundException('SectionAttempt not found');
+
+    if (cas.count === 1) {
+      await enqueueSectionTimeout(
+        { orgId, sectionAttemptId: fresh.id },
+        target.durationSeconds * 1000 + SAVE_GRACE_MS,
+      );
+    }
+
+    return {
+      sectionAttemptId: fresh.id,
+      sectionId: fresh.sectionId,
+      sequence: fresh.sequence,
+      status: fresh.status,
+      startedAt: fresh.startedAt,
+      endsAt: fresh.endsAt,
+      serverNow: now,
+      remainingSeconds: fresh.endsAt
+        ? Math.max(0, Math.floor((new Date(fresh.endsAt).getTime() - now.getTime()) / 1000))
+        : 0,
+    };
+  }
+
+  async getSectionQuestions(
+    orgId: string,
+    candidateId: string,
+    attemptId: string,
+    sectionId: string,
+  ) {
+    const { sectionAttempt: raw } = await this.loadOwnedAttemptAndSection(
+      orgId,
+      candidateId,
+      attemptId,
+      sectionId,
+    );
+    const sectionAttempt = await this.lazyExpireIfDue(orgId, raw);
+
+    if (sectionAttempt.status === 'not_started') {
+      throw new BadRequestException('Section has not been started yet');
+    }
+    if (sectionAttempt.status !== 'in_progress') {
+      throw new ConflictException('Section is already finished');
+    }
+
+    const [answers, submissions] = await Promise.all([
+      this.prisma.candidateAnswer.findMany({
+        where: { sectionAttemptId: sectionAttempt.id, orgId },
+      }),
+      this.prisma.codingSubmission.findMany({
+        where: { sectionAttemptId: sectionAttempt.id, orgId },
+      }),
+    ]);
+
+    const answerMap = new Map<string, any>(answers.map((a) => [a.questionId, a]));
+    const subMap = new Map<string, any>(submissions.map((s) => [s.questionId, s]));
+    const scoring = (sectionAttempt.scoring ?? {}) as Record<string, any>;
+    const rawQuestions = Array.isArray(sectionAttempt.questions)
+      ? (sectionAttempt.questions as any[])
+      : [];
+
+    const now = new Date();
+    const sanitized = rawQuestions.map((q) => {
+      if (q.type === 'mcq') {
+        const saved = answerMap.get(q.questionId);
+        return {
+          questionId: q.questionId,
+          type: 'mcq',
+          question: q.question,
+          options: q.options,
+          marks: q.marks,
+          savedAnswer: saved
+            ? {
+                selectedOptionId: saved.selectedOptionId,
+                markedForReview: saved.markedForReview,
+                clientSeq: saved.clientSeq,
+              }
+            : null,
+        };
+      }
+
+      const savedSub = subMap.get(q.questionId);
+      return {
+        questionId: q.questionId,
+        type: 'coding',
+        title: q.title,
+        description: q.description,
+        input_format: q.input_format,
+        output_format: q.output_format,
+        constraints: q.constraints,
+        example_test_cases: q.example_test_cases ?? [],
+        marks: q.marks,
+        allowedLanguages: scoring.allowedLanguages ?? [],
+        savedCode: savedSub
+          ? {
+              language: savedSub.language,
+              code: savedSub.code,
+              clientSeq: savedSub.clientSeq,
+            }
+          : null,
+      };
+    });
+
+    return {
+      sectionAttemptId: sectionAttempt.id,
+      sectionId: sectionAttempt.sectionId,
+      sequence: sectionAttempt.sequence,
+      status: sectionAttempt.status,
+      startedAt: sectionAttempt.startedAt,
+      endsAt: sectionAttempt.endsAt,
+      serverNow: now,
+      remainingSeconds: sectionAttempt.endsAt
+        ? Math.max(0, Math.floor((new Date(sectionAttempt.endsAt).getTime() - now.getTime()) / 1000))
+        : 0,
+      questions: sanitized,
+    };
+  }
+
+  async saveMcqAnswer(
+    orgId: string,
+    candidateId: string,
+    attemptId: string,
+    sectionId: string,
+    questionId: string,
+    dto: SaveMcqAnswerDto,
+  ) {
+    const { sectionAttempt: raw } = await this.loadOwnedAttemptAndSection(
+      orgId,
+      candidateId,
+      attemptId,
+      sectionId,
+    );
+    const sectionAttempt = await this.lazyExpireIfDue(orgId, raw);
+
+    if (sectionAttempt.status !== 'in_progress') {
+      throw new ConflictException('Section time is over or section is already submitted');
+    }
+
+    const rawQuestions = Array.isArray(sectionAttempt.questions)
+      ? (sectionAttempt.questions as any[])
+      : [];
+    const question = rawQuestions.find((q) => q.questionId === questionId);
+    if (!question || question.type !== 'mcq') {
+      throw new NotFoundException('MCQ question not found in this section');
+    }
+
+    if (dto.selectedOptionId !== undefined && dto.selectedOptionId !== null) {
+      const validOpt = (question.options ?? []).some(
+        (o: any) => o.optionId === dto.selectedOptionId,
+      );
+      if (!validOpt) {
+        throw new BadRequestException('Invalid selectedOptionId for this question');
+      }
+    }
+
+    const existing = await this.prisma.candidateAnswer.findFirst({
+      where: { sectionAttemptId: sectionAttempt.id, questionId, orgId },
+    });
+
+    if (existing && existing.clientSeq >= dto.clientSeq) {
+      return { saved: false, stale: true, answer: existing };
+    }
+
+    const now = new Date();
+    if (!existing) {
+      try {
+        const created = await this.prisma.candidateAnswer.create({
+          data: {
+            orgId,
+            sectionAttemptId: sectionAttempt.id,
+            questionId,
+            selectedOptionId: dto.selectedOptionId ?? null,
+            markedForReview: dto.markedForReview ?? false,
+            clientSeq: dto.clientSeq,
+            answeredAt: dto.selectedOptionId ? now : null,
+          },
+        });
+        return { saved: true, stale: false, answer: created };
+      } catch (err: any) {
+        if (err?.code !== 'P2002') throw err;
+      }
+    }
+
+    const updated = await this.prisma.candidateAnswer.updateMany({
+      where: {
+        sectionAttemptId: sectionAttempt.id,
+        questionId,
+        orgId,
+        clientSeq: { lt: dto.clientSeq },
+      },
+      data: {
+        ...(dto.selectedOptionId !== undefined
+          ? {
+              selectedOptionId: dto.selectedOptionId,
+              answeredAt: dto.selectedOptionId ? now : null,
+            }
+          : {}),
+        ...(dto.markedForReview !== undefined
+          ? { markedForReview: dto.markedForReview }
+          : {}),
+        clientSeq: dto.clientSeq,
+      },
+    });
+
+    const fresh = await this.prisma.candidateAnswer.findFirst({
+      where: { sectionAttemptId: sectionAttempt.id, questionId, orgId },
+    });
+    return { saved: updated.count === 1, stale: updated.count === 0, answer: fresh };
+  }
+
+  async submitSection(
+    orgId: string,
+    candidateId: string,
+    attemptId: string,
+    sectionId: string,
+  ) {
+    const { sectionAttempt: raw } = await this.loadOwnedAttemptAndSection(
+      orgId,
+      candidateId,
+      attemptId,
+      sectionId,
+    );
+
+    if (raw.status === 'not_started') {
+      throw new BadRequestException('Section has not been started yet');
+    }
+    if (['submitted', 'auto_submitted', 'expired'].includes(raw.status)) {
+      return raw;
+    }
+
+    const isLate =
+      raw.endsAt && Date.now() > new Date(raw.endsAt).getTime() + SAVE_GRACE_MS;
+    return this.finalizeSection(
+      orgId,
+      raw.id,
+      isLate ? 'auto_submitted' : 'submitted',
+    );
   }
 }

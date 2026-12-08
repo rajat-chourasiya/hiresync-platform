@@ -9,12 +9,14 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { CandidateAuthGuard } from '../../common/guards/candidate-auth.guard';
 import { AssessmentsService } from './assessments.service';
 import { UpsertAssessmentDto } from './dto/upsert-assessment.dto';
+import { SaveMcqAnswerDto } from './dto/save-mcq-answer.dto';
 
 @ApiTags('assessments')
 @Controller()
@@ -105,12 +107,81 @@ export class CandidateAssessmentsController {
   }
 
   @Get('assessment-attempts/:attemptId')
+  @Throttle({ default: { limit: 60, ttl: 60000 } })
   @ApiOperation({ summary: 'Get current state of an assessment attempt and section timers' })
   getAttemptState(@Req() req: any, @Param('attemptId') attemptId: string) {
     return this.assessmentsService.getAttemptState(
       req.candidate.orgId,
       req.candidate.candidateId,
       attemptId,
+    );
+  }
+
+  @Post('assessment-attempts/:attemptId/sections/:sectionId/start')
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
+  @ApiOperation({ summary: 'Start a section and initialize server-controlled timer (idempotent)' })
+  startSection(
+    @Req() req: any,
+    @Param('attemptId') attemptId: string,
+    @Param('sectionId') sectionId: string,
+  ) {
+    return this.assessmentsService.startSection(
+      req.candidate.orgId,
+      req.candidate.candidateId,
+      attemptId,
+      sectionId,
+    );
+  }
+
+  @Get('assessment-attempts/:attemptId/sections/:sectionId/questions')
+  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  @ApiOperation({ summary: 'Get sanitized questions and saved work for the active section' })
+  getSectionQuestions(
+    @Req() req: any,
+    @Param('attemptId') attemptId: string,
+    @Param('sectionId') sectionId: string,
+  ) {
+    return this.assessmentsService.getSectionQuestions(
+      req.candidate.orgId,
+      req.candidate.candidateId,
+      attemptId,
+      sectionId,
+    );
+  }
+
+  @Put('assessment-attempts/:attemptId/sections/:sectionId/questions/:questionId/answer')
+  @Throttle({ default: { limit: 120, ttl: 60000 } })
+  @ApiOperation({ summary: 'Autosave an MCQ answer with clientSeq ordering' })
+  saveMcqAnswer(
+    @Req() req: any,
+    @Param('attemptId') attemptId: string,
+    @Param('sectionId') sectionId: string,
+    @Param('questionId') questionId: string,
+    @Body() dto: SaveMcqAnswerDto,
+  ) {
+    return this.assessmentsService.saveMcqAnswer(
+      req.candidate.orgId,
+      req.candidate.candidateId,
+      attemptId,
+      sectionId,
+      questionId,
+      dto,
+    );
+  }
+
+  @Post('assessment-attempts/:attemptId/sections/:sectionId/submit')
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
+  @ApiOperation({ summary: 'Submit an active section (idempotent)' })
+  submitSection(
+    @Req() req: any,
+    @Param('attemptId') attemptId: string,
+    @Param('sectionId') sectionId: string,
+  ) {
+    return this.assessmentsService.submitSection(
+      req.candidate.orgId,
+      req.candidate.candidateId,
+      attemptId,
+      sectionId,
     );
   }
 }

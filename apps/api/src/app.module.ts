@@ -7,7 +7,8 @@ import { HealthModule } from './modules/health/health.module';
 import { TenantMiddleware } from './common/middleware/tenant.middleware';
 import { AuthModule } from './modules/auth/auth.module';
 import { APP_GUARD } from '@nestjs/core/constants';
-import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { CandidateThrottlerGuard } from './common/guards/candidate-throttler.guard';
 import { JobsModule } from './modules/jobs/jobs.module';
 import { ApplicationsModule } from './modules/applications/applications.module';
 import { OtpModule } from './modules/otp/otp.module';
@@ -58,7 +59,7 @@ import { AssessmentsModule } from './modules/assessments/assessments.module';
     }]),
   ],
   controllers: [AppController],
-  providers: [AppService, { provide: APP_GUARD, useClass: ThrottlerGuard },],
+  providers: [AppService, { provide: APP_GUARD, useClass: CandidateThrottlerGuard },],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer) {
