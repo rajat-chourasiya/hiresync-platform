@@ -1,10 +1,18 @@
 import express from 'express';
-import { executeCode, RunnerError } from './executor/execute';
+import { executeCode, getInstalledRuntimes, RunnerError } from './executor/execute';
 
 const app = express();
 app.use(express.json());
 
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
+
+app.get('/runtimes', async (_req, res) => {
+  try {
+    res.json(await getInstalledRuntimes());
+  } catch {
+    res.status(503).json({ error: 'Could not fetch Piston runtimes' });
+  }
+});
 
 app.post('/run', async (req, res) => {
   const { language, version, code, stdin } = req.body ?? {};
@@ -18,7 +26,10 @@ app.post('/run', async (req, res) => {
   try {
     res.json(await executeCode(language, version, code, stdin ?? ''));
   } catch (err) {
-    if (err instanceof RunnerError) return res.status(err.status).json({ error: err.message });
+    if (err instanceof RunnerError) {
+      if (err.status === 429) res.setHeader('Retry-After', '2');
+      return res.status(err.status).json({ error: err.message });
+    }
     console.error(err);
     res.status(500).json({ error: 'Unexpected runner error' });
   }

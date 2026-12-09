@@ -2,22 +2,30 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { RoundProgressionService } from '../rounds/round-progression.service';
+import { CodeExecutionService } from '../code-execution/code-execution.service';
+import { asStdin, isTestCase, normalizeOutput, normalizeTestCase } from '../../common/helpers/test-case-utils';
 import { seededShuffle } from '../../common/helpers/seeded-shuffle';
 import { UpsertAssessmentDto } from './dto/upsert-assessment.dto';
 import { SaveMcqAnswerDto } from './dto/save-mcq-answer.dto';
+import { SaveCodeDto } from './dto/save-code.dto';
+import { RunSampleCodeDto } from './dto/run-sample-code.dto';
 import {
   enqueueAssessmentGrading,
   enqueueSectionTimeout,
 } from '../queue/assessment.queue';
 
 export const SAVE_GRACE_MS = 5000;
+export const MAX_SAMPLE_RUNS_PER_QUESTION = 30;
 
 export const SUPPORTED_ASSESSMENT_LANGUAGES = [
   'python',
@@ -32,6 +40,7 @@ export class AssessmentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly roundProgressionService: RoundProgressionService,
+    @Optional() private readonly codeExecution?: CodeExecutionService,
   ) {}
 
   // ─── Staff: configure / replace Assessment structure ─────────────────────
@@ -972,5 +981,317 @@ export class AssessmentsService {
       raw.id,
       isLate ? 'auto_submitted' : 'submitted',
     );
+  }
+
+  // ─── Phase 7: Coding autosave, sample run, re-evaluate & retake ──────────
+
+  async saveCode(
+    orgId: string,
+    candidateId: string,
+    attemptId: string,
+    sectionId: string,
+    questionId: string,
+    dto: SaveCodeDto,
+  ) {
+    const { sectionAttempt: raw } = await this.loadOwnedAttemptAndSection(
+      orgId,
+      candidateId,
+      attemptId,
+      sectionId,
+    );
+    const sectionAttempt = await this.lazyExpireIfDue(orgId, raw);
+
+    if (sectionAttempt.status !== 'in_progress') {
+      throw new ConflictException('Section time is over or section is already submitted');
+    }
+
+    const rawQuestions = Array.isArray(sectionAttempt.questions)
+      ? (sectionAttempt.questions as any[])
+      : [];
+    const question = rawQuestions.find((q) => q.questionId === questionId);
+    if (!question || question.type !== 'coding') {
+      throw new NotFoundException('Coding question not found in this section');
+    }
+
+    const scoring = (sectionAttempt.scoring ?? {}) as Record<string, any>;
+    const allowed: string[] = Array.isArray(scoring.allowedLanguages)
+      ? scoring.allowedLanguages
+      : [];
+    if (allowed.length > 0 && !allowed.includes(dto.language)) {
+      throw new BadRequestException(`Language "${dto.language}" is not allowed for this section`);
+    }
+
+    const existing = await this.prisma.codingSubmission.findFirst({
+      where: { sectionAttemptId: sectionAttempt.id, questionId, orgId },
+    });
+    if (existing?.isFinal) {
+      throw new ConflictException('Code submission is already finalized');
+    }
+    if (existing && existing.clientSeq >= dto.clientSeq) {
+      return { saved: false, stale: true, submission: existing };
+    }
+
+    if (!existing) {
+      try {
+        const created = await this.prisma.codingSubmission.create({
+          data: {
+            orgId,
+            sectionAttemptId: sectionAttempt.id,
+            questionId,
+            language: dto.language,
+            code: dto.code,
+            clientSeq: dto.clientSeq,
+          },
+        });
+        return { saved: true, stale: false, submission: created };
+      } catch (err: any) {
+        if (err?.code !== 'P2002') throw err;
+      }
+    }
+
+    const updated = await this.prisma.codingSubmission.updateMany({
+      where: {
+        sectionAttemptId: sectionAttempt.id,
+        questionId,
+        orgId,
+        isFinal: false,
+        clientSeq: { lt: dto.clientSeq },
+      },
+      data: {
+        language: dto.language,
+        code: dto.code,
+        clientSeq: dto.clientSeq,
+      },
+    });
+
+    const fresh = await this.prisma.codingSubmission.findFirst({
+      where: { sectionAttemptId: sectionAttempt.id, questionId, orgId },
+    });
+    return { saved: updated.count === 1, stale: updated.count === 0, submission: fresh };
+  }
+
+  async runSampleCases(
+    orgId: string,
+    candidateId: string,
+    attemptId: string,
+    sectionId: string,
+    questionId: string,
+    dto: RunSampleCodeDto,
+  ) {
+    if (!this.codeExecution) {
+      throw new BadRequestException('Code execution service is unavailable');
+    }
+
+    const { sectionAttempt: raw } = await this.loadOwnedAttemptAndSection(
+      orgId,
+      candidateId,
+      attemptId,
+      sectionId,
+    );
+    const sectionAttempt = await this.lazyExpireIfDue(orgId, raw);
+
+    if (sectionAttempt.status !== 'in_progress') {
+      throw new ConflictException('Section time is over or section is already submitted');
+    }
+
+    const rawQuestions = Array.isArray(sectionAttempt.questions)
+      ? (sectionAttempt.questions as any[])
+      : [];
+    const question = rawQuestions.find((q) => q.questionId === questionId);
+    if (!question || question.type !== 'coding') {
+      throw new NotFoundException('Coding question not found in this section');
+    }
+
+    const scoring = (sectionAttempt.scoring ?? {}) as Record<string, any>;
+    const allowed: string[] = Array.isArray(scoring.allowedLanguages)
+      ? scoring.allowedLanguages
+      : [];
+    if (allowed.length > 0 && !allowed.includes(dto.language)) {
+      throw new BadRequestException(`Language "${dto.language}" is not allowed for this section`);
+    }
+
+    const existing = await this.prisma.codingSubmission.findFirst({
+      where: { sectionAttemptId: sectionAttempt.id, questionId, orgId },
+    });
+    const currentRunCount = existing?.runCount ?? 0;
+    if (currentRunCount >= MAX_SAMPLE_RUNS_PER_QUESTION) {
+      throw new HttpException(
+        `Sample run limit (${MAX_SAMPLE_RUNS_PER_QUESTION}) reached for this question`,
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    if (!existing) {
+      await this.prisma.codingSubmission.create({
+        data: {
+          orgId,
+          sectionAttemptId: sectionAttempt.id,
+          questionId,
+          language: dto.language,
+          code: dto.code,
+          runCount: 1,
+        },
+      });
+    } else {
+      await this.prisma.codingSubmission.updateMany({
+        where: { id: existing.id, orgId },
+        data: { runCount: { increment: 1 } },
+      });
+    }
+
+    const samples = (question.example_test_cases ?? [])
+      .map(normalizeTestCase)
+      .filter(isTestCase);
+
+    const results: Array<{
+      caseIndex: number;
+      input: unknown;
+      expectedOutput: unknown;
+      actualOutput: string;
+      passed: boolean;
+      outcome: string;
+      errorMessage: string | null;
+    }> = [];
+    for (let i = 0; i < samples.length; i++) {
+      const tc = samples[i];
+      const exec = await this.codeExecution.run(
+        dto.language,
+        '*',
+        dto.code,
+        asStdin(tc.input),
+      );
+      const passed =
+        exec.outcome === 'success' &&
+        normalizeOutput(exec.stdout) === normalizeOutput(tc.expected);
+      results.push({
+        caseIndex: i,
+        input: tc.input,
+        expectedOutput: tc.expected,
+        actualOutput: exec.stdout,
+        passed,
+        outcome: exec.outcome === 'success' ? (passed ? 'passed' : 'wrong_answer') : exec.outcome,
+        errorMessage: exec.errorMessage,
+      });
+    }
+
+    return {
+      runCount: currentRunCount + 1,
+      maxRuns: MAX_SAMPLE_RUNS_PER_QUESTION,
+      results,
+    };
+  }
+
+  async reEvaluateAttempt(orgId: string, candidateRoundId: string, actor: string) {
+    const cr = await this.prisma.candidateRound.findFirst({
+      where: { id: candidateRoundId, orgId },
+    });
+    if (!cr) throw new NotFoundException('CandidateRound not found');
+
+    const latest = await this.prisma.assessmentAttempt.findFirst({
+      where: { candidateRoundId, orgId },
+      orderBy: { attemptNumber: 'desc' },
+    });
+    if (!latest) throw new NotFoundException('No AssessmentAttempt found for this round');
+    if (!['evaluated', 'evaluation_failed'].includes(latest.status)) {
+      throw new BadRequestException(
+        `Cannot re-evaluate attempt in status "${latest.status}"`,
+      );
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.assessmentResult.deleteMany({
+        where: { attemptId: latest.id, orgId },
+      });
+      await tx.assessmentAttempt.updateMany({
+        where: { id: latest.id, orgId },
+        data: { status: 'submitted' },
+      });
+      await tx.auditLog.create({
+        data: {
+          orgId,
+          actorId: actor,
+          action: 'assessment.re_evaluate',
+          resourceType: 'AssessmentAttempt',
+          resourceId: latest.id,
+          metadata: { candidateRoundId },
+        },
+      });
+    });
+
+    await enqueueAssessmentGrading({ orgId, attemptId: latest.id });
+    return { attemptId: latest.id, status: 'submitted', queued: true };
+  }
+
+  async authorizeRetake(
+    orgId: string,
+    candidateRoundId: string,
+    reason: string,
+    actor: string,
+  ) {
+    const cr = await this.prisma.candidateRound.findFirst({
+      where: { id: candidateRoundId, orgId },
+      include: { application: true },
+    });
+    if (!cr) throw new NotFoundException('CandidateRound not found');
+
+    const latest = await this.prisma.assessmentAttempt.findFirst({
+      where: { candidateRoundId, orgId },
+      orderBy: { attemptNumber: 'desc' },
+    });
+    if (!latest || !['evaluated', 'evaluation_failed'].includes(latest.status)) {
+      throw new BadRequestException(
+        'Previous assessment attempt must be finished before authorizing a retake',
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      let currentRound = cr;
+      if (currentRound.status === 'in_progress') {
+        // When evaluation_failed left round in_progress, unlock directly
+        await tx.candidateRound.updateMany({
+          where: { id: currentRound.id, orgId, status: 'in_progress' },
+          data: { status: 'unlocked', statusReason: reason, updatedBy: actor },
+        });
+        currentRound = (await tx.candidateRound.findFirst({
+          where: { id: currentRound.id, orgId },
+          include: { application: true },
+        }))!;
+      } else {
+        await this.roundProgressionService.transition(currentRound, 'unlocked', {
+          actor,
+          reason,
+          tx,
+        });
+      }
+
+      if (['rejected', 'on_hold'].includes(cr.application.status)) {
+        await tx.application.updateMany({
+          where: { id: cr.applicationId, orgId },
+          data: { status: 'applied' },
+        });
+      }
+
+      await tx.assessmentAttempt.updateMany({
+        where: { id: latest.id, orgId },
+        data: { retakeAuthorizedBy: actor, retakeReason: reason },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId,
+          actorId: actor,
+          action: 'assessment.retake_authorized',
+          resourceType: 'CandidateRound',
+          resourceId: candidateRoundId,
+          metadata: { previousAttemptId: latest.id, attemptNumber: latest.attemptNumber, reason },
+        },
+      });
+
+      return {
+        candidateRoundId,
+        status: 'unlocked',
+        nextAttemptNumber: latest.attemptNumber + 1,
+      };
+    });
   }
 }
