@@ -64,15 +64,15 @@ export class InterviewGateway implements OnGatewayConnection, OnGatewayDisconnec
   }
 
   private async loadInterview(interviewId: string, orgId: string) {
-    const interview = await prisma.interview.findUnique({ where: { id: interviewId } });
-    if (!interview || interview.orgId !== orgId) return null; // tenant isolation
-    return interview;
+    if (!orgId || !interviewId) return null;
+    return prisma.interview.findFirst({ where: { id: interviewId, orgId } });
   }
 
   // ---- Main room (video/code collaboration) — unchanged from before ----
   @SubscribeMessage('room:join')
   async handleJoinRoom(@ConnectedSocket() socket: Socket, @MessageBody() data: { roomId: string; interviewId: string }) {
     const user = socket.data.user as SocketUser;
+    if (!user?.orgId) return socket.emit('error', { message: 'Unauthorized' });
     const interview = await this.loadInterview(data.interviewId, user.orgId);
     if (!interview || interview.roomId !== data.roomId) return socket.emit('error', { message: 'Invalid room' });
 
@@ -127,6 +127,7 @@ async handleCursorMove(@ConnectedSocket() socket: Socket, @MessageBody() data: {
   @SubscribeMessage('chat:join')
   async handleChatJoin(@ConnectedSocket() socket: Socket, @MessageBody() data: { interviewId: string; channel: 'candidate' | 'interviewer' }) {
     const user = socket.data.user as SocketUser;
+    if (!user?.orgId) return socket.emit('error', { message: 'Unauthorized' });
     const interview = await this.loadInterview(data.interviewId, user.orgId);
     if (!interview) return socket.emit('error', { message: 'Interview not found' });
 
@@ -188,9 +189,10 @@ async handleCopilotAsk(
   @MessageBody() data: { interviewId: string; candidateId: string; question: string },
 ) {
   const user = socket.data.user as SocketUser;
+  if (!user?.orgId) return socket.emit('error', { message: 'Unauthorized' });
 
-  const interview = await prisma.interview.findUnique({ where: { id: data.interviewId } });
-  if (!interview || interview.orgId !== user.orgId) {
+  const interview = await this.loadInterview(data.interviewId, user.orgId);
+  if (!interview) {
     return socket.emit('error', { message: 'Interview not found' });
   }
 

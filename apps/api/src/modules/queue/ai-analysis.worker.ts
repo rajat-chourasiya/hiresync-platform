@@ -94,7 +94,10 @@ export const aiAnalysisWorker = new Worker(
       },
     });
 
-    await prisma.application.update({ where: { id: applicationId }, data: { aiAnalysisStatus: 'done' } });
+    await prisma.application.updateMany({
+      where: { id: applicationId, orgId },
+      data: { aiAnalysisStatus: 'done' },
+    });
   },
   { connection: aiAnalysisConnection, concurrency: 3 },
 );
@@ -102,7 +105,12 @@ export const aiAnalysisWorker = new Worker(
 aiAnalysisWorker.on('failed', async (job, err) => {
   logger.error(`Job ${job?.id} failed: ${err.message}`);
   if (job && job.attemptsMade >= (job.opts.attempts ?? 1)) {
-    const { applicationId } = job.data as { applicationId: string };
-    await prisma.application.update({ where: { id: applicationId }, data: { aiAnalysisStatus: 'failed' } });
+    const { applicationId, orgId } = job.data as { applicationId: string; orgId?: string };
+    if (orgId) {
+      await prisma.application.updateMany({
+        where: { id: applicationId, orgId },
+        data: { aiAnalysisStatus: 'failed' },
+      });
+    }
   }
 });
