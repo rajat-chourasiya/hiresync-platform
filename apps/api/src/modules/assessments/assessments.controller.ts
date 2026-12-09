@@ -17,6 +17,9 @@ import { CandidateAuthGuard } from '../../common/guards/candidate-auth.guard';
 import { AssessmentsService } from './assessments.service';
 import { UpsertAssessmentDto } from './dto/upsert-assessment.dto';
 import { SaveMcqAnswerDto } from './dto/save-mcq-answer.dto';
+import { SaveCodeDto } from './dto/save-code.dto';
+import { RunSampleCodeDto } from './dto/run-sample-code.dto';
+import { RetakeAssessmentDto } from './dto/retake-assessment.dto';
 
 @ApiTags('assessments')
 @Controller()
@@ -82,6 +85,36 @@ export class StaffAssessmentsController {
     return this.assessmentsService.getStaffCandidateAssessment(
       req.user.orgId,
       candidateRoundId,
+    );
+  }
+
+  @Post('rounds/candidate-rounds/:candidateRoundId/assessment/re-evaluate')
+  @RequirePermission('rounds.override')
+  @ApiOperation({ summary: 'Re-run automated grading for a finished or failed assessment attempt' })
+  reEvaluateAttempt(
+    @Req() req: any,
+    @Param('candidateRoundId') candidateRoundId: string,
+  ) {
+    return this.assessmentsService.reEvaluateAttempt(
+      req.user.orgId,
+      candidateRoundId,
+      req.user.sub,
+    );
+  }
+
+  @Post('rounds/candidate-rounds/:candidateRoundId/retake')
+  @RequirePermission('rounds.override')
+  @ApiOperation({ summary: 'Authorize a retake for a finished assessment round' })
+  authorizeRetake(
+    @Req() req: any,
+    @Param('candidateRoundId') candidateRoundId: string,
+    @Body() dto: RetakeAssessmentDto,
+  ) {
+    return this.assessmentsService.authorizeRetake(
+      req.user.orgId,
+      candidateRoundId,
+      dto.reason,
+      req.user.sub,
     );
   }
 }
@@ -182,6 +215,46 @@ export class CandidateAssessmentsController {
       req.candidate.candidateId,
       attemptId,
       sectionId,
+    );
+  }
+
+  @Put('assessment-attempts/:attemptId/sections/:sectionId/questions/:questionId/code')
+  @Throttle({ default: { limit: 120, ttl: 60000 } })
+  @ApiOperation({ summary: 'Autosave coding solution with clientSeq ordering' })
+  saveCode(
+    @Req() req: any,
+    @Param('attemptId') attemptId: string,
+    @Param('sectionId') sectionId: string,
+    @Param('questionId') questionId: string,
+    @Body() dto: SaveCodeDto,
+  ) {
+    return this.assessmentsService.saveCode(
+      req.candidate.orgId,
+      req.candidate.candidateId,
+      attemptId,
+      sectionId,
+      questionId,
+      dto,
+    );
+  }
+
+  @Post('assessment-attempts/:attemptId/sections/:sectionId/questions/:questionId/run')
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  @ApiOperation({ summary: 'Run code against sample test cases only' })
+  runSampleCases(
+    @Req() req: any,
+    @Param('attemptId') attemptId: string,
+    @Param('sectionId') sectionId: string,
+    @Param('questionId') questionId: string,
+    @Body() dto: RunSampleCodeDto,
+  ) {
+    return this.assessmentsService.runSampleCases(
+      req.candidate.orgId,
+      req.candidate.candidateId,
+      attemptId,
+      sectionId,
+      questionId,
+      dto,
     );
   }
 }
