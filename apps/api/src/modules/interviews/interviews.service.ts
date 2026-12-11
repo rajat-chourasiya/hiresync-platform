@@ -10,6 +10,7 @@ import {
 import { PrismaService } from '../../database/prisma.service';
 import { ScheduleInterviewDto, VALID_TOOLS } from './dto/schedule-interview.dto';
 import * as crypto from 'crypto';
+import * as jwt from 'jsonwebtoken';
 import { EmailService } from '../email/email.service';
 import { RescheduleInterviewDto } from './dto/reschedule-interview.dto';
 import { CancelInterviewDto } from './dto/cancel-interview.dto';
@@ -633,6 +634,32 @@ async cancel(orgId: string, interviewId: string, dto: CancelInterviewDto) {
         data: { participants: { push: participantId } },
       });
     }
+  }
+
+  /** Issues a Socket.IO-compatible candidate session JWT for magic-link joins. */
+  issueCandidateSessionToken(candidateId: string, orgId: string, interviewId: string): string {
+    const secret = process.env.CANDIDATE_SESSION_SECRET;
+    if (!secret) throw new Error('CANDIDATE_SESSION_SECRET is not configured');
+    return jwt.sign({ candidateId, orgId, interviewId }, secret, { expiresIn: '6h' });
+  }
+
+  /** Issues a Socket.IO-compatible staff access JWT for magic-link joins. */
+  async issueStaffSessionToken(
+    interviewerId: string,
+    orgId: string,
+    interviewId: string,
+  ): Promise<string> {
+    const secret = process.env.JWT_ACCESS_SECRET;
+    if (!secret) throw new Error('JWT_ACCESS_SECRET is not configured');
+    const user = await this.prisma.user.findFirst({
+      where: { id: interviewerId, orgId },
+      select: { role: true },
+    });
+    return jwt.sign(
+      { sub: interviewerId, role: user?.role ?? 'interviewer', orgId, interviewId },
+      secret,
+      { expiresIn: '6h' },
+    );
   }
 
   async updateGroupCandidates(

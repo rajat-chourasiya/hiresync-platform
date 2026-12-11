@@ -1,9 +1,11 @@
-import { Controller, Get, Patch, Body, UseGuards, Req } from '@nestjs/common';
-import { ApiBearerAuth } from '@nestjs/swagger';
+import { Controller, Get, Patch, Param, Body, UseGuards, Req, NotFoundException } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CandidateAuthGuard } from '../../common/guards/candidate-auth.guard';
 import { PrismaService } from '../../database/prisma.service';
 import { UpdateTimezoneDto } from '../../common/dto/update-timezone.dto';
+import { signCloudinaryAssetUrl } from '../../common/helpers/cloudinary-url';
 
+@ApiTags('candidate-portal')
 @Controller('candidate')
 @UseGuards(CandidateAuthGuard)
 @ApiBearerAuth()
@@ -38,5 +40,25 @@ export class CandidatePortalController {
         aiResumeAnalysis: { select: { tier: true } }, 
       },
     });
+  }
+
+  @Get('applications/:id/resume-url')
+  @ApiOperation({ summary: 'Get short-lived signed download URL for own application resume' })
+  async myApplicationResumeUrl(@Req() req: any, @Param('id') id: string) {
+    const application = await this.prisma.application.findFirst({
+      where: {
+        id,
+        orgId: req.candidate.orgId,
+        candidateId: req.candidate.candidateId,
+      },
+      include: { candidate: { select: { resumeUrl: true } } },
+    });
+    if (!application || !application.candidate?.resumeUrl) {
+      throw new NotFoundException('Application resume not found');
+    }
+    return {
+      url: signCloudinaryAssetUrl(null, application.candidate.resumeUrl, 300),
+      expiresInSeconds: 300,
+    };
   }
 }

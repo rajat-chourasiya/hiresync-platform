@@ -6,13 +6,15 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 import axios from 'axios';
 import { RESUME_MATCH_SYSTEM_PROMPT, buildJobDescriptionBlock } from '../ai/prompts/resume-match-v3.prompt';
 import { generateWithFallback } from '../../common/helpers/gemini-fallback';
+import { signCloudinaryAssetUrl } from '../../common/helpers/cloudinary-url';
 
 const logger = new Logger('AiAnalysisWorker');
 const prisma = new PrismaClient();
 const gemini = new GoogleGenerativeAI(process.env.GEMINI_API_KEY as string);
 
 async function fetchResumeAsBase64(resumeUrl: string): Promise<string> {
-  const response = await axios.get(resumeUrl, { responseType: 'arraybuffer' });
+  const signedUrl = signCloudinaryAssetUrl(null, resumeUrl, 300);
+  const response = await axios.get(signedUrl, { responseType: 'arraybuffer' });
   return Buffer.from(response.data).toString('base64');
 }
 

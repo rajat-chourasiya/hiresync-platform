@@ -54,6 +54,14 @@ export class ApplicationsController {
     return this.applicationsService.findOne(req.user.orgId, id);
   }
 
+  @Get('applications/:id/resume-url')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermission('applications.view')
+  @ApiBearerAuth()
+  getResumeUrl(@Req() req: any, @Param('id') id: string) {
+    return this.applicationsService.getResumeDownloadUrl(req.user.orgId, id);
+  }
+
   // Recruiter-facing: multiple applications listByJobRanked with AI analysis (protected)
   @Get('jobs/:jobId/applications/ranked')
   @UseGuards(JwtAuthGuard)
