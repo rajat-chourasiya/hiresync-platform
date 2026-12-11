@@ -1,4 +1,4 @@
-import { Inject, Injectable, BadRequestException, Logger } from '@nestjs/common';
+import { Inject, Injectable, BadRequestException, NotFoundException, Logger } from '@nestjs/common';
 import Razorpay from 'razorpay';
 import * as crypto from 'crypto';
 import { v2 as CloudinaryType } from 'cloudinary';
@@ -9,6 +9,7 @@ import { VerifyPaymentDto } from './dto/verify-payment.dto';
 import { getPlanAmount } from './constants/plans';
 import { CLOUDINARY } from '../storage/cloudinary/cloudinary.provider';
 import { EmailService } from '../email/email.service';
+import { signCloudinaryAssetUrl } from '../../common/helpers/cloudinary-url';
 import { generateInvoicePdfBuffer } from './invoice/invoice-generator';
 
 @Injectable()
@@ -108,7 +109,13 @@ export class BillingService {
       try {
         const result = await new Promise<any>((resolve, reject) => {
           const stream = this.cloudinary.uploader.upload_stream(
-            { folder: `receipts/${orgId}`, resource_type: 'raw', public_id: `receipt-${orderId}`, format: 'pdf' },
+            {
+              folder: `receipts/${orgId}`,
+              resource_type: 'raw',
+              type: 'authenticated',
+              public_id: `receipt-${orderId}`,
+              format: 'pdf',
+            },
             (error, result) => (error ? reject(error) : resolve(result)),
           );
           stream.end(pdfBuffer);
@@ -126,9 +133,24 @@ export class BillingService {
 
       const admin = await this.prisma.user.findFirst({ where: { orgId, role: 'org_admin' } });
       if (admin) {
-        await this.emailService.sendPaymentReceipt(admin.email, org.name, planId, amount, uploadedUrl);
+        const emailSignedUrl = signCloudinaryAssetUrl(this.cloudinary, uploadedUrl, 3600);
+        await this.emailService.sendPaymentReceipt(admin.email, org.name, planId, amount, emailSignedUrl);
       }
     }
+  }
+
+  async getReceiptDownloadUrl(orgId: string, paymentId: string) {
+    const payment = await this.prisma.payment.findFirst({
+      where: { id: paymentId, organizationId: orgId },
+      select: { id: true, pdfUrl: true },
+    });
+    if (!payment || !payment.pdfUrl) {
+      throw new NotFoundException('Payment receipt not found');
+    }
+    return {
+      url: signCloudinaryAssetUrl(this.cloudinary, payment.pdfUrl, 300),
+      expiresInSeconds: 300,
+    };
   }
 
   async handleWebhook(rawBody: string, signature: string) {

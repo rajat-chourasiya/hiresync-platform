@@ -108,8 +108,18 @@ async joinViaCandidateLink(
   await this.videoService.createCall(interview.roomId, verifiedCandidateId, memberIds);
   await this.interviewsService.recordRoomParticipant(interview.id, verifiedCandidateId);
   const streamToken = this.videoService.generateUserToken(verifiedCandidateId);
+  const sessionToken = this.interviewsService.issueCandidateSessionToken(
+    verifiedCandidateId,
+    interview.orgId,
+    interview.id,
+  );
 
-  return { roomId: interview.roomId, token: streamToken, apiKey: process.env.STREAM_API_KEY };
+  return {
+    roomId: interview.roomId,
+    token: streamToken,
+    sessionToken,
+    apiKey: process.env.STREAM_API_KEY,
+  };
 }
 
 @Get('join/staff')
@@ -129,8 +139,18 @@ async joinViaInterviewerLink(
   await this.videoService.createCall(interview.roomId, verifiedInterviewerId, memberIds);
   await this.interviewsService.recordRoomParticipant(interview.id, verifiedInterviewerId);
   const streamToken = this.videoService.generateUserToken(verifiedInterviewerId);
+  const sessionToken = await this.interviewsService.issueStaffSessionToken(
+    verifiedInterviewerId,
+    interview.orgId,
+    interview.id,
+  );
 
-  return { roomId: interview.roomId, token: streamToken, apiKey: process.env.STREAM_API_KEY };
+  return {
+    roomId: interview.roomId,
+    token: streamToken,
+    sessionToken,
+    apiKey: process.env.STREAM_API_KEY,
+  };
 }
 
   @Patch(':id/reschedule')

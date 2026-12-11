@@ -5,6 +5,7 @@ import { aiAnalysisQueue } from '../queue/ai-analysis.queue';
 import { ReviewApplicationDto } from './dto/review-application.dto';
 import { EmailService } from '../email/email.service';
 import { RoundsService } from '../rounds/rounds.service';
+import { signCloudinaryAssetUrl } from '../../common/helpers/cloudinary-url';
 
 const LEVEL_WEIGHT: Record<string, number> = {
   FRESHER: 0, L1: 1, L2: 2, L3: 3, L4: 4, L5: 5, L6: 6,
@@ -229,4 +230,18 @@ async review(orgId: string, applicationId: string, dto: ReviewApplicationDto) {
 
   return updated;
 }
+
+  async getResumeDownloadUrl(orgId: string, applicationId: string) {
+    const application = await this.prisma.application.findFirst({
+      where: { id: applicationId, orgId },
+      include: { candidate: { select: { resumeUrl: true } } },
+    });
+    if (!application || !application.candidate?.resumeUrl) {
+      throw new NotFoundException('Application resume not found');
+    }
+    return {
+      url: signCloudinaryAssetUrl(null, application.candidate.resumeUrl, 300),
+      expiresInSeconds: 300,
+    };
+  }
 }
