@@ -83,8 +83,8 @@ export class RoundsService {
         }
       }
 
-      // Verify assigned interviewers belong to the same org
-      if (!isAiOnly && round.assignedInterviewerIds?.length) {
+      // Verify assigned interviewers/reviewers belong to the same org
+      if (round.assignedInterviewerIds?.length) {
         const orgUsers = await this.prisma.user.findMany({
           where: { orgId, id: { in: round.assignedInterviewerIds } },
           select: { id: true },
