@@ -29,6 +29,16 @@ interface SocketUser {
 export class InterviewGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @WebSocketServer() server!: Server;
   private logger = new Logger(InterviewGateway.name);
+  private activeQuestionTimers = new Map<
+    string,
+    {
+      questionId: string;
+      question: unknown;
+      startedAt: Date;
+      endsAt: Date;
+      timeoutRef: NodeJS.Timeout;
+    }
+  >();
 
   handleConnection(socket: Socket) {
     const token = socket.handshake.auth?.token as string;
@@ -54,15 +64,15 @@ export class InterviewGateway implements OnGatewayConnection, OnGatewayDisconnec
   }
 
   private async loadInterview(interviewId: string, orgId: string) {
-    const interview = await prisma.interview.findUnique({ where: { id: interviewId } });
-    if (!interview || interview.orgId !== orgId) return null; // tenant isolation
-    return interview;
+    if (!orgId || !interviewId) return null;
+    return prisma.interview.findFirst({ where: { id: interviewId, orgId } });
   }
 
   // ---- Main room (video/code collaboration) — unchanged from before ----
   @SubscribeMessage('room:join')
   async handleJoinRoom(@ConnectedSocket() socket: Socket, @MessageBody() data: { roomId: string; interviewId: string }) {
     const user = socket.data.user as SocketUser;
+    if (!user?.orgId) return socket.emit('error', { message: 'Unauthorized' });
     const interview = await this.loadInterview(data.interviewId, user.orgId);
     if (!interview || interview.roomId !== data.roomId) return socket.emit('error', { message: 'Invalid room' });
 
@@ -71,6 +81,23 @@ export class InterviewGateway implements OnGatewayConnection, OnGatewayDisconnec
 
     user.roomId = data.roomId;
     socket.join(data.roomId);
+
+    // Record join in InterviewRoom.participants for attendance tracking
+    const room = await prisma.interviewRoom.findUnique({
+      where: { interviewId: interview.id },
+      select: { participants: true },
+    });
+    if (!room) {
+      await prisma.interviewRoom.create({
+        data: { interviewId: interview.id, participants: [user.id] },
+      });
+    } else if (!room.participants.includes(user.id)) {
+      await prisma.interviewRoom.update({
+        where: { interviewId: interview.id },
+        data: { participants: { push: user.id } },
+      });
+    }
+
     this.server.to(data.roomId).emit('presence:joined', { userId: user.id, type: user.type });
   }
 
@@ -100,6 +127,7 @@ async handleCursorMove(@ConnectedSocket() socket: Socket, @MessageBody() data: {
   @SubscribeMessage('chat:join')
   async handleChatJoin(@ConnectedSocket() socket: Socket, @MessageBody() data: { interviewId: string; channel: 'candidate' | 'interviewer' }) {
     const user = socket.data.user as SocketUser;
+    if (!user?.orgId) return socket.emit('error', { message: 'Unauthorized' });
     const interview = await this.loadInterview(data.interviewId, user.orgId);
     if (!interview) return socket.emit('error', { message: 'Interview not found' });
 
@@ -161,9 +189,10 @@ async handleCopilotAsk(
   @MessageBody() data: { interviewId: string; candidateId: string; question: string },
 ) {
   const user = socket.data.user as SocketUser;
+  if (!user?.orgId) return socket.emit('error', { message: 'Unauthorized' });
 
-  const interview = await prisma.interview.findUnique({ where: { id: data.interviewId } });
-  if (!interview || interview.orgId !== user.orgId) {
+  const interview = await this.loadInterview(data.interviewId, user.orgId);
+  if (!interview) {
     return socket.emit('error', { message: 'Interview not found' });
   }
 
@@ -201,4 +230,104 @@ async handleCopilotAsk(
   });
 }
 }
+
+  // ---- Human Interview Question Timer ----
+  @SubscribeMessage('question:assign')
+  async handleAssignQuestion(
+    @ConnectedSocket() socket: Socket,
+    @MessageBody()
+    data: {
+      interviewId: string;
+      questionId?: string;
+      question: unknown;
+      durationSeconds: number;
+    },
+  ) {
+    const user = socket.data.user as SocketUser;
+    if (!user) return;
+    if (!Number.isFinite(data.durationSeconds) || data.durationSeconds <= 0) {
+      return socket.emit('error', { message: 'durationSeconds must be positive' });
+    }
+
+    const interview = await this.loadInterview(data.interviewId, user.orgId);
+    if (!interview) return socket.emit('error', { message: 'Interview not found' });
+
+    if (!canAccessInterviewerChannel(user, interview)) {
+      return socket.emit('error', { message: 'Only interviewers can assign timed questions' });
+    }
+
+    const prevTimer = this.activeQuestionTimers.get(interview.roomId);
+    if (prevTimer) clearTimeout(prevTimer.timeoutRef);
+
+    const questionId = data.questionId ?? `q-${Date.now()}`;
+    const startedAt = new Date();
+    const endsAt = new Date(startedAt.getTime() + data.durationSeconds * 1000);
+
+    const timeoutRef = setTimeout(() => {
+      this.activeQuestionTimers.delete(interview.roomId);
+      this.server?.to(interview.roomId).emit('question:expired', {
+        interviewId: interview.id,
+        questionId,
+        endedAt: new Date(),
+      });
+    }, data.durationSeconds * 1000);
+    timeoutRef.unref?.();
+
+    this.activeQuestionTimers.set(interview.roomId, {
+      questionId,
+      question: data.question,
+      startedAt,
+      endsAt,
+      timeoutRef,
+    });
+
+    this.server?.to(interview.roomId).emit('question:assigned', {
+      interviewId: interview.id,
+      questionId,
+      question: data.question,
+      durationSeconds: data.durationSeconds,
+      startedAt,
+      endsAt,
+      serverNow: startedAt,
+    });
+  }
+
+  @SubscribeMessage('question:submit')
+  async handleSubmitQuestionAnswer(
+    @ConnectedSocket() socket: Socket,
+    @MessageBody()
+    data: {
+      interviewId: string;
+      questionId: string;
+      answer?: string;
+      code?: string;
+      language?: string;
+    },
+  ) {
+    const user = socket.data.user as SocketUser;
+    if (!user || user.type !== 'candidate') return;
+
+    const interview = await this.loadInterview(data.interviewId, user.orgId);
+    if (!interview || !canAccessCandidateChannel(user, interview)) {
+      return socket.emit('error', { message: 'Not authorized for this interview' });
+    }
+
+    const active = this.activeQuestionTimers.get(interview.roomId);
+    if (!active || active.questionId !== data.questionId) {
+      return socket.emit('error', { message: 'No active question or timer expired' });
+    }
+    if (Date.now() > active.endsAt.getTime() + 2000) {
+      return socket.emit('error', { message: 'Question time is over' });
+    }
+
+    this.server?.to(interview.roomId).emit('question:submitted', {
+      interviewId: interview.id,
+      questionId: data.questionId,
+      candidateId: user.id,
+      answer: data.answer ?? null,
+      code: data.code ?? null,
+      language: data.language ?? null,
+      submittedAt: new Date(),
+    });
+  }
 }

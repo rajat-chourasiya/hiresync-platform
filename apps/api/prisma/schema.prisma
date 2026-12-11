@@ -567,6 +567,7 @@ model RoundTemplate {
 
   candidateRounds CandidateRound[]
   interviews      Interview[]
+  assessment      Assessment?
 
   @@unique([jobId, roundNumber])
   @@index([orgId])
@@ -594,6 +595,7 @@ model CandidateRound {
   roundTemplate   RoundTemplate    @relation(fields: [roundTemplateId], references: [id])
   application     Application      @relation(fields: [applicationId], references: [id], onDelete: Cascade)
   candidateProfile CandidateProfile @relation(fields: [candidateId], references: [id])
+  attempts        AssessmentAttempt[]
 
   @@unique([roundTemplateId, applicationId])
   @@index([orgId])
@@ -601,4 +603,186 @@ model CandidateRound {
   @@index([roundTemplateId, status])
   @@index([candidateId])
   @@map("candidate_rounds")
+}
+
+model RoundQuestion {
+  id                  String   @id @default(uuid())
+  orgId               String
+  jobId               String
+  roundTemplateId     String
+  roundType           String
+  section             String?
+  assessmentSectionId String?
+  difficulty          String?
+  topicTags           String[] @default([])
+  data                Json
+  marks               Decimal? @db.Decimal(6, 2)
+  contentHash         String
+  status              String   @default("draft") // draft | approved | retired
+  createdAt           DateTime @default(now())
+
+  assessmentSection AssessmentSection? @relation(fields: [assessmentSectionId], references: [id])
+
+  @@unique([roundTemplateId, contentHash])
+  @@index([orgId])
+  @@index([roundTemplateId, status])
+  @@index([assessmentSectionId, status])
+  @@map("round_questions")
+}
+
+model Assessment {
+  id                       String   @id @default(uuid())
+  orgId                    String
+  jobId                    String
+  roundTemplateId          String   @unique
+  title                    String
+  overallPassPercent       Int      @default(60)
+  randomizeQuestions       Boolean  @default(false)
+  randomizeOptions         Boolean  @default(false)
+  showResultToCandidate    Boolean  @default(false)
+  sectionStartGraceSeconds Int      @default(600)
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  roundTemplate RoundTemplate       @relation(fields: [roundTemplateId], references: [id])
+  sections      AssessmentSection[]
+  attempts      AssessmentAttempt[]
+
+  @@index([orgId])
+  @@index([jobId])
+  @@map("assessments")
+}
+
+model AssessmentSection {
+  id                 String   @id @default(uuid())
+  orgId              String
+  assessmentId       String
+  sequence           Int
+  name               String
+  sectionType        String   // mcq | coding
+  category           String?
+  difficulty         String?
+  durationSeconds    Int
+  questionCount      Int
+  marksPerQuestion   Decimal  @db.Decimal(6, 2)
+  negativeMarks      Decimal  @default(0) @db.Decimal(6, 2)
+  unansweredMarks    Decimal  @default(0) @db.Decimal(6, 2)
+  allowNegativeScore Boolean  @default(false)
+  passPercent        Int?
+  allowedLanguages   String[] @default([])
+  codingScoring      String   @default("partial") // partial | all_or_nothing
+
+  assessment     Assessment      @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+  roundQuestions RoundQuestion[]
+
+  @@unique([assessmentId, sequence])
+  @@index([orgId])
+  @@map("assessment_sections")
+}
+
+model AssessmentAttempt {
+  id                 String    @id @default(uuid())
+  orgId              String
+  assessmentId       String
+  candidateRoundId   String
+  candidateId        String
+  attemptNumber      Int       @default(1)
+  status             String    @default("in_progress") // in_progress | submitted | evaluating | evaluated | evaluation_failed
+  startedAt          DateTime  @default(now())
+  submittedAt        DateTime?
+  retakeAuthorizedBy String?
+  retakeReason       String?
+
+  assessment     Assessment        @relation(fields: [assessmentId], references: [id])
+  candidateRound CandidateRound    @relation(fields: [candidateRoundId], references: [id], onDelete: Cascade)
+  sections       SectionAttempt[]
+  result         AssessmentResult?
+
+  @@unique([candidateRoundId, attemptNumber])
+  @@index([orgId])
+  @@index([candidateId])
+  @@index([assessmentId, status])
+  @@map("assessment_attempts")
+}
+
+model SectionAttempt {
+  id              String    @id @default(uuid())
+  orgId           String
+  attemptId       String
+  sectionId       String
+  sequence        Int
+  status          String    @default("not_started") // not_started | in_progress | submitted | auto_submitted | expired
+  durationSeconds Int
+  startedAt       DateTime?
+  endsAt          DateTime?
+  submittedAt     DateTime?
+  questions       Json
+  scoring         Json
+
+  attempt           AssessmentAttempt  @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  answers           CandidateAnswer[]
+  codingSubmissions CodingSubmission[]
+
+  @@unique([attemptId, sequence])
+  @@index([orgId])
+  @@index([status, endsAt])
+  @@map("section_attempts")
+}
+
+model CandidateAnswer {
+  id               String    @id @default(uuid())
+  orgId            String
+  sectionAttemptId String
+  questionId       String
+  selectedOptionId String?
+  markedForReview  Boolean   @default(false)
+  clientSeq        Int       @default(0)
+  answeredAt       DateTime?
+  updatedAt        DateTime  @updatedAt
+
+  sectionAttempt SectionAttempt @relation(fields: [sectionAttemptId], references: [id], onDelete: Cascade)
+
+  @@unique([sectionAttemptId, questionId])
+  @@index([orgId])
+  @@map("candidate_answers")
+}
+
+model CodingSubmission {
+  id               String    @id @default(uuid())
+  orgId            String
+  sectionAttemptId String
+  questionId       String
+  language         String
+  code             String
+  clientSeq        Int       @default(0)
+  runCount         Int       @default(0)
+  isFinal          Boolean   @default(false)
+  finalizedAt      DateTime?
+  result           Json?
+  score            Decimal?  @db.Decimal(6, 2)
+  updatedAt        DateTime  @updatedAt
+
+  sectionAttempt SectionAttempt @relation(fields: [sectionAttemptId], references: [id], onDelete: Cascade)
+
+  @@unique([sectionAttemptId, questionId])
+  @@index([orgId])
+  @@map("coding_submissions")
+}
+
+model AssessmentResult {
+  id             String   @id @default(uuid())
+  orgId          String
+  attemptId      String   @unique
+  sectionScores  Json
+  totalScore     Decimal  @db.Decimal(8, 2)
+  maxScore       Decimal  @db.Decimal(8, 2)
+  percent        Decimal  @db.Decimal(5, 2)
+  passed         Boolean
+  failureReasons String[] @default([])
+  evaluatedAt    DateTime @default(now())
+
+  attempt AssessmentAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@map("assessment_results")
 }

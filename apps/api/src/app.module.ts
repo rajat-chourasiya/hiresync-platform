@@ -7,7 +7,8 @@ import { HealthModule } from './modules/health/health.module';
 import { TenantMiddleware } from './common/middleware/tenant.middleware';
 import { AuthModule } from './modules/auth/auth.module';
 import { APP_GUARD } from '@nestjs/core/constants';
-import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { CandidateThrottlerGuard } from './common/guards/candidate-throttler.guard';
 import { JobsModule } from './modules/jobs/jobs.module';
 import { ApplicationsModule } from './modules/applications/applications.module';
 import { OtpModule } from './modules/otp/otp.module';
@@ -26,6 +27,7 @@ import { QuestionsModule } from './modules/questions/questions.module';
 import { ComparisonModule } from './modules/comparison/comparison.module';
 import { RolesModule } from './modules/roles/roles.module';
 import { RoundsModule } from './modules/rounds/rounds.module';
+import { AssessmentsModule } from './modules/assessments/assessments.module';
 
 @Module({
   imports: [
@@ -50,13 +52,14 @@ import { RoundsModule } from './modules/rounds/rounds.module';
     ComparisonModule,
     RolesModule,
     RoundsModule,
+    AssessmentsModule,
     ThrottlerModule.forRoot([{
       ttl: Number(process.env.THROTTLE_TTL) * 1000,
       limit: Number(process.env.THROTTLE_LIMIT),
     }]),
   ],
   controllers: [AppController],
-  providers: [AppService, { provide: APP_GUARD, useClass: ThrottlerGuard },],
+  providers: [AppService, { provide: APP_GUARD, useClass: CandidateThrottlerGuard },],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer) {

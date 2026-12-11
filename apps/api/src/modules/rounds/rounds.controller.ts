@@ -33,4 +33,18 @@ export class RoundsController {
   listByJob(@Req() req: any, @Param('jobId') jobId: string) {
     return this.roundsService.listByJob(req.user.orgId, jobId);
   }
+
+  @Get('jobs/:jobId/rounds/:roundTemplateId/pool')
+  @RequirePermission('applications.view')
+  @ApiOperation({ summary: 'List unlocked, unscheduled candidates in a round pool' })
+  @ApiParam({ name: 'jobId', description: 'Job ID' })
+  @ApiParam({ name: 'roundTemplateId', description: 'RoundTemplate ID' })
+  @ApiResponse({ status: 200, description: 'Eligible candidates waiting in pool' })
+  getRoundPool(
+    @Req() req: any,
+    @Param('jobId') jobId: string,
+    @Param('roundTemplateId') roundTemplateId: string,
+  ) {
+    return this.roundsService.getRoundPool(req.user.orgId, jobId, roundTemplateId);
+  }
 }

@@ -4,6 +4,8 @@ import {
   BadGatewayException,
   ServiceUnavailableException,
   GatewayTimeoutException,
+  HttpException,
+  HttpStatus,
 } from '@nestjs/common';
 import axios from 'axios';
 
@@ -42,6 +44,7 @@ export class CodeExecutionService {
       if (err.response) {
         const message = err.response.data?.error ?? err.response.data?.message ?? 'Code execution failed';
         if (err.response.status === 400) return new BadRequestException(message);
+        if (err.response.status === 429) return new HttpException(message, HttpStatus.TOO_MANY_REQUESTS);
         if (err.response.status === 504) return new GatewayTimeoutException(message);
         if (err.response.status === 503) return new ServiceUnavailableException(message);
         return new BadGatewayException(message);

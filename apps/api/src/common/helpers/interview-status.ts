@@ -6,6 +6,7 @@ export type InterviewLike = {
   scheduledEnd: Date;
   interviewerIds: string[];
   candidateIds: string[];
+  absentCandidateIds?: string[];
 };
 
 export const INTERVIEW_ACTIVE_STATUSES = ['scheduled', 'in_progress', 'awaiting_feedback'];
@@ -26,8 +27,13 @@ const APPLICATION_STATUS_FOR: Record<string, string> = {
   cancelled: 'shortlisted',
 };
 
-export const expectedFeedbackCount = (i: Pick<InterviewLike, 'interviewerIds' | 'candidateIds'>) =>
-  i.interviewerIds.length * i.candidateIds.length;
+export const expectedFeedbackCount = (
+  i: Pick<InterviewLike, 'interviewerIds' | 'candidateIds' | 'absentCandidateIds'>,
+) => {
+  const absentSet = new Set(i.absentCandidateIds ?? []);
+  const presentCount = i.candidateIds.filter((id) => !absentSet.has(id)).length;
+  return i.interviewerIds.length * presentCount;
+};
 
 export function deriveInterviewStatus(i: InterviewLike, feedbackSubmitted: number, now = new Date()): string {
   if (i.status === 'cancelled') return 'cancelled';
@@ -46,7 +52,13 @@ export async function syncInterviewLifecycle(prisma: PrismaClient, interviewId: 
   const interview = await prisma.interview.findUnique({ where: { id: interviewId } });
   if (!interview) return null;
 
-  const submitted = await prisma.feedback.count({ where: { interviewId } });
+  const absentIds = interview.absentCandidateIds ?? [];
+  const submitted = await prisma.feedback.count({
+    where: {
+      interviewId,
+      ...(absentIds.length > 0 ? { candidateId: { notIn: absentIds } } : {}),
+    },
+  });
   const next = deriveInterviewStatus(interview, submitted);
 
   let changed = false;
@@ -58,17 +70,20 @@ export async function syncInterviewLifecycle(prisma: PrismaClient, interviewId: 
     changed = true;
   }
 
-  const applicationStatus = APPLICATION_STATUS_FOR[next];
-  if (applicationStatus) {
-    await prisma.application.updateMany({
-      where: {
-        orgId: interview.orgId,
-        jobId: interview.jobId,
-        candidateId: { in: interview.candidateIds },
-        status: { in: APPLICATION_INTERVIEW_STATUSES.filter((s) => s !== applicationStatus) },
-      },
-      data: { status: applicationStatus },
-    });
+  // Mirror Application.status only for legacy interviews without a RoundTemplate
+  if (!interview.roundTemplateId) {
+    const applicationStatus = APPLICATION_STATUS_FOR[next];
+    if (applicationStatus) {
+      await prisma.application.updateMany({
+        where: {
+          orgId: interview.orgId,
+          jobId: interview.jobId,
+          candidateId: { in: interview.candidateIds },
+          status: { in: APPLICATION_INTERVIEW_STATUSES.filter((s) => s !== applicationStatus) },
+        },
+        data: { status: applicationStatus },
+      });
+    }
   }
 
   return { status: next, changed };

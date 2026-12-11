@@ -9,6 +9,8 @@ import { GlobalExceptionFilter } from './common/filters/global-exception.filter'
 import { SanitizeInterceptor } from './common/interceptors/sanitize.interceptor';
 import './modules/queue/interview-status.worker';
 import './modules/queue/interview-reminder.worker';
+import './modules/queue/assessment-timers.worker';
+import './modules/queue/assessment-grading.worker';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, {
