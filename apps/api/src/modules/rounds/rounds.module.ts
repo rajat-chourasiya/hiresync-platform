@@ -12,9 +12,10 @@ import { RoundQuestionBankController } from './round-question-bank.controller';
 import { DatabaseModule } from '../../database/database.module';
 import { AiModule } from '../ai/ai.module';
 import { CodeExecutionModule } from '../code-execution/code-execution.module';
+import { EmailModule } from '../email/email.module';
 
 @Module({
-  imports: [DatabaseModule, AiModule, CodeExecutionModule],
+  imports: [DatabaseModule, AiModule, CodeExecutionModule, EmailModule],
   controllers: [
     RoundsController,
     CandidateRoundProgressionController,

@@ -1,15 +1,20 @@
 import {
   Injectable,
   BadRequestException,
+  ForbiddenException,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
-import { Prisma } from '@prisma/client';
+import { Prisma, RoundTemplate } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { GeminiService } from '../ai/providers/gemini.service';
 import { ProblemVerifierService } from '../code-execution/problem-verifier.service';
+import { EmailService } from '../email/email.service';
+import { hasPermission } from '../../common/constants/permissions';
 import { AI_ONLY_ROUND_TYPES } from './constants/round-types';
 import { buildQuestionBankPrompt } from './prompts/question-bank.prompt';
+import { parseAiJson } from '../../common/helpers/ai-json';
 import { GenerateQuestionBankDto } from './dto/generate-question-bank.dto';
 import { CreateBankQuestionDto } from './dto/create-bank-question.dto';
 import { UpdateBankQuestionDto } from './dto/update-bank-question.dto';
@@ -45,7 +50,88 @@ export class RoundQuestionBankService {
     private prisma: PrismaService,
     private gemini: GeminiService,
     private verifier: ProblemVerifierService,
+    @Optional() private emailService?: EmailService,
   ) {}
+
+  private async assertCanManageBank(
+    orgId: string,
+    template: RoundTemplate,
+    actor?: { sub: string; role: string },
+  ) {
+    if (!actor) return;
+    if (hasPermission(actor.role, 'jobs.create')) return;
+    if (template.assignedInterviewerIds?.includes(actor.sub)) return;
+
+    const userRoles = await this.prisma.userRole.findMany({
+      where: { userId: actor.sub },
+      include: {
+        role: { include: { permissions: { include: { permission: true } } } },
+      },
+    });
+    const hasCustomPerm = userRoles.some((ur) =>
+      ur.role.permissions.some((rp) => rp.permission.name === 'jobs.create'),
+    );
+    if (hasCustomPerm) return;
+
+    throw new ForbiddenException(
+      'Only recruiters/admins or interviewers assigned to this round can manage its question bank',
+    );
+  }
+
+  private async notifyReviewers(
+    orgId: string,
+    reviewerIds: string[],
+    subject: string,
+    html: string,
+  ) {
+    if (!this.emailService || reviewerIds.length === 0) return;
+    const users = await this.prisma.user.findMany({
+      where: { orgId, id: { in: reviewerIds } },
+      select: { email: true },
+    });
+    await Promise.allSettled(
+      users.map((u) => this.emailService!.sendEmail(u.email, subject, html)),
+    );
+  }
+
+  async assignReviewers(
+    orgId: string,
+    jobId: string,
+    roundTemplateId: string,
+    reviewerIds: string[],
+  ) {
+    const template = await this.loadAiTemplate(orgId, jobId, roundTemplateId);
+    const uniqueIds = Array.from(new Set(reviewerIds));
+
+    if (uniqueIds.length > 0) {
+      const orgUsers = await this.prisma.user.findMany({
+        where: { orgId, id: { in: uniqueIds } },
+        select: { id: true },
+      });
+      const validIds = new Set(orgUsers.map((u) => u.id));
+      const invalidIds = uniqueIds.filter((id) => !validIds.has(id));
+      if (invalidIds.length > 0) {
+        throw new BadRequestException('Invalid interviewer/reviewer IDs for this organization');
+      }
+    }
+
+    await this.prisma.roundTemplate.updateMany({
+      where: { id: roundTemplateId, jobId, orgId },
+      data: { assignedInterviewerIds: uniqueIds },
+    });
+
+    await this.notifyReviewers(
+      orgId,
+      uniqueIds,
+      `Assigned to review AI question bank: ${template.roundName}`,
+      `<p>You have been assigned to review, approve, or generate questions for the AI assessment round <strong>${template.roundName}</strong>.</p>`,
+    );
+
+    return {
+      roundTemplateId,
+      assignedReviewerIds: uniqueIds,
+    };
+  }
 
   private async loadAiTemplate(orgId: string, jobId: string, roundTemplateId: string) {
     const template = await this.prisma.roundTemplate.findFirst({
@@ -76,8 +162,10 @@ export class RoundQuestionBankService {
     jobId: string,
     roundTemplateId: string,
     dto: GenerateQuestionBankDto,
+    actor?: { sub: string; role: string },
   ) {
     const template = await this.loadAiTemplate(orgId, jobId, roundTemplateId);
+    await this.assertCanManageBank(orgId, template, actor);
     const section = await this.validateSectionOwnership(orgId, roundTemplateId, dto.sectionId);
 
     const job = await this.prisma.job.findFirst({ where: { id: jobId, orgId } });
@@ -117,10 +205,9 @@ export class RoundQuestionBankService {
     });
 
     const raw = await this.gemini.generate(prompt, { jsonMode: true });
-    const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
     let parsed: any;
     try {
-      parsed = JSON.parse(cleaned);
+      parsed = parseAiJson(raw);
     } catch {
       throw new BadRequestException('AI returned invalid JSON — please try again');
     }
@@ -181,6 +268,15 @@ export class RoundQuestionBankService {
       }
     }
 
+    if (saved > 0 && template.assignedInterviewerIds?.length) {
+      await this.notifyReviewers(
+        orgId,
+        template.assignedInterviewerIds,
+        `${saved} draft question(s) ready for review: ${template.roundName}`,
+        `<p>${saved} new AI-generated draft question(s) were added to <strong>${template.roundName}</strong>. Please review and approve them.</p>`,
+      );
+    }
+
     return {
       requested,
       saved,
@@ -198,8 +294,10 @@ export class RoundQuestionBankService {
     jobId: string,
     roundTemplateId: string,
     dto: CreateBankQuestionDto,
+    actor?: { sub: string; role: string },
   ) {
     const template = await this.loadAiTemplate(orgId, jobId, roundTemplateId);
+    await this.assertCanManageBank(orgId, template, actor);
     const section = await this.validateSectionOwnership(orgId, roundTemplateId, dto.sectionId);
 
     const isCoding =
@@ -248,8 +346,10 @@ export class RoundQuestionBankService {
     roundTemplateId: string,
     status?: string,
     sectionId?: string,
+    actor?: { sub: string; role: string },
   ) {
-    await this.loadAiTemplate(orgId, jobId, roundTemplateId);
+    const template = await this.loadAiTemplate(orgId, jobId, roundTemplateId);
+    await this.assertCanManageBank(orgId, template, actor);
     return this.prisma.roundQuestion.findMany({
       where: {
         orgId,
@@ -262,8 +362,14 @@ export class RoundQuestionBankService {
     });
   }
 
-  async getStatus(orgId: string, jobId: string, roundTemplateId: string) {
+  async getStatus(
+    orgId: string,
+    jobId: string,
+    roundTemplateId: string,
+    actor?: { sub: string; role: string },
+  ) {
     const template = await this.loadAiTemplate(orgId, jobId, roundTemplateId);
+    await this.assertCanManageBank(orgId, template, actor);
     const rows = await this.prisma.roundQuestion.groupBy({
       by: ['status'],
       where: { orgId, jobId, roundTemplateId },
@@ -295,8 +401,10 @@ export class RoundQuestionBankService {
     roundTemplateId: string,
     questionId: string,
     dto: UpdateBankQuestionDto,
+    actor?: { sub: string; role: string },
   ) {
-    await this.loadAiTemplate(orgId, jobId, roundTemplateId);
+    const template = await this.loadAiTemplate(orgId, jobId, roundTemplateId);
+    await this.assertCanManageBank(orgId, template, actor);
     const question = await this.prisma.roundQuestion.findFirst({
       where: { id: questionId, roundTemplateId, jobId, orgId },
     });
